@@ -14,6 +14,7 @@ import psutil
 import yaml
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import FileResponse, JSONResponse, Response
 from jsonschema import Draft202012Validator, FormatChecker
 from starlette.concurrency import run_in_threadpool
@@ -430,16 +431,38 @@ for path, operations in contract["paths"].items():
         )
 
 
+def unknown_api():
+    return JSONResponse(
+        dict(
+            code="NOT_FOUND",
+            message="接口不存在",
+            requestId=uuid.uuid4().hex,
+            data=None,
+        ),
+        status_code=404,
+    )
+
+
 @app.get("/{path:path}", include_in_schema=False)
 def spa(path: str):
     root = (ROOT / "frontend/dist").resolve()
     index = root / "index.html"
-    if path.split("/")[0] == "api" or not index.is_file():
+    if path.split("/")[0] == "api":
+        return unknown_api()
+    if not index.is_file():
         raise HTTPException(404)
     file = (root / path).resolve()
     if not file.is_relative_to(root):
         raise HTTPException(404)
     return FileResponse(file if file.is_file() else index)
+
+
+@app.exception_handler(405)
+async def method_not_allowed(request: Request, exc: HTTPException):
+    # The GET-only SPA fallback also matches unknown API paths for other methods.
+    if request.url.path.startswith("/api/") and request.scope.get("endpoint") is spa:
+        return unknown_api()
+    return await http_exception_handler(request, exc)
 
 
 if __name__ == "__main__":

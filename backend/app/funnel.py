@@ -1,4 +1,5 @@
 import json
+import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -137,9 +138,14 @@ def size(s, cash, mid):
     return n, money(n * mid)
 
 
-def rr(mid, stop, target):
+def raw_rr(mid, stop, target):
     if target > mid > stop:
-        return money((target - mid) / (mid - stop))
+        return (target - mid) / (mid - stop)
+
+
+def rr(mid, stop, target):
+    ratio = raw_rr(mid, stop, target)
+    return money(ratio) if ratio is not None else None
 
 
 def universe(m, day, code=None):
@@ -350,7 +356,13 @@ def execute(run, sync=True):
     start = time.monotonic()
     try:
         fields = screen(run["id"], run["tradeDate"], sync)
-    except Exception:
+    except Exception as exc:
+        logging.getLogger("my_stock").error(
+            "选股失败 run_id=%s trade_date=%s exception=%s",
+            run["id"],
+            run["tradeDate"],
+            type(exc).__name__,
+        )
         fields = dict(
             status="FAILED", error_message="行情、配置或选股计算异常，请检查数据源"
         )
@@ -500,7 +512,7 @@ def screen(i, day, sync):
         if e["kronos_status"] != "OK":
             continue
         device = pred["device"]
-        target = D(money(pred["target"]))
+        target = D(str(pred["target"]))
         with db(True) as c:
             args = (e["code"], day, s["kronos_model_tier"], len(dates))
             old = one(
@@ -526,11 +538,11 @@ def screen(i, day, sync):
             e["kronos_prediction_id"] = old.get("id") or insert(
                 c, "kronos_predictions", fields
             )
-        ratio = rr(mid, stop, target)
+        ratio = raw_rr(mid, stop, target)
         e.update(
             target_price=money(target),
             target_gain_pct=ledger.pct(target - mid, mid),
-            rr_ratio=ratio,
+            rr_ratio=money(ratio) if ratio is not None else None,
         )
         if (
             not ok
@@ -540,11 +552,11 @@ def screen(i, day, sync):
             and e["pattern_type"] != "PULLBACK"
         ):
             continue
-        if D(ratio) >= D(s["min_rr_ratio"]):
-            qualified.append(e)
-        elif D(ratio) >= D("1.5"):
+        if ratio >= D(s["min_rr_ratio"]):
+            qualified.append((ratio, e))
+        elif ratio >= D("1.5"):
             e["tier"] = "NEAR_MISS"
-    top = sorted(qualified, key=lambda e: -D(e["rr_ratio"]))[:5]
+    top = [e for _, e in sorted(qualified, key=lambda pair: -pair[0])[:5]]
     for e in top:
         n, total = size(s, cash, D(e["buy_mid"]))
         e.update(

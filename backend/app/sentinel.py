@@ -1,7 +1,7 @@
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from . import config, funnel, ledger
 from .adapters import ths
@@ -139,11 +139,24 @@ def gate(c, key, day, code):
 
 
 def emit(
-    signal, title, text, level="BLUE", queue="SYSTEM", code=None, name=None, **extra
+    signal,
+    title,
+    text,
+    level="BLUE",
+    queue="SYSTEM",
+    code=None,
+    name=None,
+    *,
+    job_name=None,
+    **extra,
 ):
     day = today()
     key = f"{day}:{code or 'SYS'}:{signal}"
+    if job_name:
+        key += f":{job_name}"
     with db(True) as c:
+        if job_name and one(c, "select id from alert_logs where dedup_key=?", key):
+            return
         base = settings(c)["intranet_base_url"].rstrip("/")
         path = (
             ("/portfolio/" if queue == "PORTFOLIO" else "/stock/") + code
@@ -262,7 +275,10 @@ def signals(c, p, price, change, s):
         triggers.append(("TIME_STOP", "时间止损", cost))
     for signal, label, reference in triggers:
         free, frozen = v["sellableShares"], v["frozenShares"]
-        text = f"现价 {price} 元，参考线 {reference} 元，成本 {cost} 元，浮盈亏 {v['unrealizedPnlPct']}%。今日可卖 {free} 股，另有 {frozen} 股受 T+1 限制明日开盘处置。"
+        text = f"现价 {price} 元，参考线 {reference} 元，成本 {cost} 元，浮盈亏 {v['unrealizedPnlPct']}%。今日可卖 {free} 股"
+        if frozen:
+            text += f"，另有 {frozen} 股受 T+1 限制明日开盘处置"
+        text += "。"
         text += (
             f"已持有 {v['holdingTradingDays']} 个交易日，建议评估换股。"
             if signal == "TIME_STOP"
@@ -469,11 +485,27 @@ def brief(k, label):
     )
 
 
-def job(name, fn):
+BACKOFF = (60, 300, 900)
+tick_lock = threading.Lock()
+funnel_future = None
+
+
+def notify_failure(name):
+    emit(
+        "OPS_JOB_FAILED",
+        "定时任务连续失败",
+        f"{name} 已连续失败 3 次，请检查行情及配置。",
+        job_name=name,
+    )
+
+
+def job(name, fn, day, attempt):
     start = time.monotonic()
     try:
         result = fn()
-        state = {"FAILED": "FAILED", "PARTIAL": "WARN"}.get(result, "SUCCESS")
+        state = {"FAILED": "FAILED", "PARTIAL": "WARN", "WARN": "WARN"}.get(
+            result, "SUCCESS"
+        )
     except Exception:
         state = "FAILED"
     with db(True) as c:
@@ -483,7 +515,8 @@ def job(name, fn):
             dict(
                 job_name=name,
                 status=state,
-                trade_date=today(),
+                trade_date=day,
+                created_at=now().isoformat(),
                 summary="任务完成"
                 if state == "SUCCESS"
                 else "执行失败，请检查行情及配置",
@@ -491,41 +524,95 @@ def job(name, fn):
             ),
         )
 
+    if state != "SUCCESS" and attempt == 3 and day == today():
+        notify_failure(name)
+
 
 def tick():
-    t = now().strftime("%H:%M")
+    if not tick_lock.acquire(False):
+        return
+    try:
+        schedule()
+    finally:
+        tick_lock.release()
+
+
+def schedule():
+    global funnel_future
+    clock = now()
+    t = clock.strftime("%H:%M")
+    day = today()
     with db() as c:
-        done = {
+        history = rows(
+            c,
+            "select job_name,status,created_at from system_job_logs where trade_date=? order by id",
+            day,
+        )
+        notified = {
             r[0]
             for r in c.execute(
-                "select job_name from system_job_logs where trade_date=?", (today(),)
+                "select dedup_key from alert_logs where trade_date=? and signal_type='OPS_JOB_FAILED'",
+                (day,),
             )
         }
         s = settings(c)
-        ran = one(c, "select id from funnel_runs where trade_date=?", today())
+        ran = one(
+            c,
+            "select id from funnel_runs where trade_date=? and (trigger_type='MANUAL' or status in ('RUNNING','SUCCESS'))",
+            day,
+        )
+    jobs = {}
+    for row in history:
+        jobs.setdefault(row["job_name"], []).append(row)
+
+    def due(name):
+        attempts = jobs.get(name, [])
+        if not attempts:
+            return 1
+        if any(r["status"] == "SUCCESS" for r in attempts):
+            return 0
+        n = len(attempts)
+        # Recover a restart between committing the third failure and queuing its alert.
+        if n >= 3 and f"{day}:SYS:OPS_JOB_FAILED:{name}" not in notified:
+            notify_failure(name)
+        if n > len(BACKOFF):
+            return 0
+        last_attempt = datetime.fromisoformat(attempts[-1]["created_at"])
+        if clock >= last_attempt + timedelta(seconds=BACKOFF[n - 1]):
+            return n + 1
+        return 0
+
     if (
         t >= "08:30"
-        and "job_calendar_sync" not in done
+        and (attempt := due("job_calendar_sync"))
         and config.secret("ths_api_key")
     ):
-        job("job_calendar_sync", ths.calendar)
-    if not trading(today()):
+        job("job_calendar_sync", ths.calendar, day, attempt)
+    if not trading(day):
         return
-    if t >= "08:50" and "job_ex_dividend_adjust" not in done:
-        job("job_ex_dividend_adjust", actions)
+    if t >= "08:50" and (attempt := due("job_ex_dividend_adjust")):
+        job("job_ex_dividend_adjust", actions, day, attempt)
     for k, label in [
         ("premarket", "今日盘前作战速览"),
         ("close", "今日收盘持仓小结"),
         ("plan", "明日作战清单"),
     ]:
         name = "job_brief_" + k
-        if s[name[4:] + "_enabled"] and t == s[name[4:] + "_time"] and name not in done:
-            job(name, lambda k=k, label=label: brief(k, label))
+        if (
+            s[name[4:] + "_enabled"]
+            and (t == s[name[4:] + "_time"] or name in jobs)
+            and (attempt := due(name))
+        ):
+            job(name, lambda k=k, label=label: brief(k, label), day, attempt)
     if (
         t >= "16:00"
         and not ran
+        and (funnel_future is None or funnel_future.done())
         and not funnel.lock.locked()
+        and (attempt := due("job_funnel_eod"))
         and config.secret("ths_api_key")
     ):
         run = funnel.begin({}, "SCHEDULED" if t == "16:00" else "WAKE_CATCHUP")
-        pool.submit(job, "job_funnel_eod", lambda: funnel.execute(run))
+        funnel_future = pool.submit(
+            job, "job_funnel_eod", lambda: funnel.execute(run), day, attempt
+        )

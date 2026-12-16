@@ -41,7 +41,9 @@ def dashboard(c):
     top = [
         dto(p)
         for p in picks
-        if p["tier"] == "TOP_PICK" and not p["removed_from_today"] and temp and not red
+        if temp
+        and not p["removed_from_today"]
+        and (p["tier"] == "TOP_PICK" or red and p["tier"] == "NEAR_MISS")
     ]
     return dict(
         temperature=dto(temp) if temp else None,
@@ -49,12 +51,12 @@ def dashboard(c):
         positions=ledger.overview(c)["positions"],
         topCandidates=top,
         nearMissCount=sum(p["tier"] == "NEAR_MISS" for p in picks),
-        candidateEmptyReason=None
+        candidateEmptyReason="MARKET_RED"
+        if red
+        else None
         if top
         else "NOT_RUN_YET"
         if not temp
-        else "MARKET_RED"
-        if red
         else "NO_QUALIFIED_STOCK"
         if funnel.latest(c)
         else "NOT_RUN_YET",

@@ -144,7 +144,7 @@ def adjust(c, code, day, d, s):
     return True
 
 
-def apply_trade(c, t):
+def apply_trade(c, t, *, undo_buy=False):
     code, n, day = t["code"], t["shares"], t["trade_date"]
     p = position(c, code)
     total = p.get("total_shares", 0)
@@ -191,6 +191,10 @@ def apply_trade(c, t):
         day,
     )
     free = sum(lot["remaining_shares"] for lot in lots)
+    if undo_buy and n > total:
+        raise Error(
+            "tradeId", "撤销该笔买入将导致后续历史卖出出现负持仓，请先撤销关联卖出记录"
+        )
     if n > free:
         raise Error(
             "shares",
@@ -228,7 +232,7 @@ def apply_trade(c, t):
             break
 
 
-def replay(c, code):
+def replay(c, code, *, undo_buy=False):
     previous = position(c, code)
     c.execute("delete from portfolio_positions where code=?", (code,))
     events = rows(
@@ -243,7 +247,7 @@ def replay(c, code):
         key=lambda r: (r.get("trade_date") or r["ex_date"], "side" in r, r["id"]),
     ):
         if "side" in e:
-            apply_trade(c, e)
+            apply_trade(c, e, undo_buy=undo_buy)
         elif p := position(c, code):
             apply_action(c, p, e)
     if (
@@ -329,11 +333,13 @@ def create(c, r):
 
 
 def delete(c, i):
-    code = require(
-        one(c, "select code from portfolio_trades where id=? and not is_deleted", i)
-    )["code"]
+    trade = require(
+        one(
+            c, "select code,side from portfolio_trades where id=? and not is_deleted", i
+        )
+    )
     c.execute("update portfolio_trades set is_deleted=1 where id=?", (i,))
-    replay(c, code)
+    replay(c, trade["code"], undo_buy=trade["side"] == "BUY")
     return overview(c)
 
 
@@ -424,7 +430,7 @@ def overview(c):
     limit = one(
         c,
         "select suggested_pos_max from market_temperature_snapshots order by trade_date desc,id desc",
-    ).get("suggested_pos_max", 0)
+    ).get("suggested_pos_max")
     ratio = pct(value, capital)
     return dict(
         totalCapital=money(capital),
@@ -435,6 +441,6 @@ def overview(c):
         totalRealizedNetPnl=money(realized),
         positionRatioPct=ratio,
         suggestedPosMaxPct=limit,
-        overPositionWarning=D(ratio) > limit,
+        overPositionWarning=limit is not None and D(ratio) > limit,
         positions=positions,
     )

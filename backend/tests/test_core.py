@@ -373,7 +373,7 @@ def test_settings(client, storage, caplog):
     ]:
         res = put(**patch)
         assert res.status_code == 400 and res.json()["data"]["fieldErrors"]
-    key = "abcd-fixture-private-9876"
+    key = "abcd" + storage.name + "9876"
     r = put(
         thsApiKeyPlain=key,
         llmApiKeyPlain=key,
@@ -412,6 +412,7 @@ def test_settings(client, storage, caplog):
 
 
 def test_contract(client):
+    assert main.contract["info"]["version"] == "1.0.2"
     paths = {
         (r.path, r.operation_id) for r in main.app.routes if r.path.startswith(API)
     }
@@ -759,7 +760,11 @@ def test_eod_public_inputs_and_rr(storage, monkeypatch):
                 custom_stop_loss="9.30",
             ),
         )
-    for target, tier in [("11.60", "TOP_PICK"), ("11.20", "NEAR_MISS")]:
+    for target, tier in [
+        ("11.60", "TOP_PICK"),
+        ("11.20", "NEAR_MISS"),
+        ("11.39664", "NEAR_MISS"),
+    ]:
 
         def predict(stocks, model, target=target):
             return {
@@ -790,6 +795,9 @@ def test_eod_public_inputs_and_rr(storage, monkeypatch):
                 c, "select * from funnel_candidates where run_id=?", run["id"]
             )
             assert result["sector_name"] == "食品" and result["tier"] == tier, result
+            if target == "11.39664":
+                assert funnel.raw_rr(D(10), D("9.30"), D(target)) == D("1.9952")
+                assert result["rr_ratio"] == "2.00" and report["n3_after_kronos"] == 0
             assert report["n4_final_top"] == int(tier == "TOP_PICK")
 
 
@@ -870,3 +878,244 @@ def test_poll_no_temperature(client, monkeypatch):
                 signal_type="STOP_LOSS", t1_sellable_shares=2000, t1_frozen_shares=1000
             )
         ]
+
+
+def test_cold_overview(client):
+    post(client, n=3000)
+
+    def overview():
+        return client.get(API + "/portfolio/overview").json()["data"]
+
+    data = overview()
+    assert data["positions"] and D(data["positionRatioPct"]) > 20
+    assert data["suggestedPosMaxPct"] is None and data["overPositionWarning"] is False
+    with db.db(True) as c:
+        funnel.save_temp(c, db.settings(c), temp() | dict(limit_down_count=35))
+    data = overview()
+    assert data["suggestedPosMaxPct"] == 20 and data["overPositionWarning"] is True
+
+
+def test_stop_unfrozen(client):
+    post(client, stopLossPrice="9.50")
+    card = signals("9.45")[0]
+    assert card["t1_frozen_shares"] == 0 and "今日可卖 1000 股。" in card["text"]
+    assert "另有" not in card["text"] and "T+1" not in card["text"]
+
+
+def test_undo_buy_rollback(client):
+    buy = post(client)["trade"]
+    post(client, side="SELL", day=DAY, n=500)
+
+    def snapshot():
+        with db.db() as c:
+            return [
+                db.rows(c, "select * from " + table + " order by rowid")
+                for table in (
+                    "portfolio_trades",
+                    "portfolio_positions",
+                    "portfolio_lots",
+                )
+            ]
+
+    before = snapshot()
+    response = client.delete(API + "/portfolio/trades/" + str(buy["id"]))
+    assert response.status_code == 400 and response.json()["code"] == "VALIDATION_ERROR"
+    assert (
+        response.json()["message"]
+        == "撤销该笔买入将导致后续历史卖出出现负持仓，请先撤销关联卖出记录"
+    )
+    assert snapshot() == before
+
+
+@pytest.mark.parametrize("spa", [False, True])
+def test_api_not_found(client, storage, monkeypatch, spa):
+    monkeypatch.setattr(main, "ROOT", storage)
+    if spa:
+        dist = storage / "frontend/dist"
+        dist.mkdir(parents=True)
+        (dist / "index.html").write_text("spa")
+    for response in (client.get("/api/unknown"), client.post(API + "/unknown")):
+        body = response.json()
+        assert response.status_code == 404 and body["requestId"] and body["message"]
+        assert body == dict(
+            code="NOT_FOUND",
+            message=body["message"],
+            requestId=body["requestId"],
+            data=None,
+        )
+
+
+def test_background_failure(client, monkeypatch, caplog):
+    import time
+
+    marker = "sensitive-" + DAY
+
+    def crash(*args):
+        raise RuntimeError(marker)
+
+    monkeypatch.setattr(funnel, "screen", crash)
+    res = client.post(
+        API + "/screener/runs/trigger", json=dict(syncMarketData=False, tradeDate=DAY)
+    )
+    run = res.json()["data"]["id"]
+    for _ in range(200):
+        with db.db() as c:
+            row = db.one(c, "select * from funnel_runs where id=?", run)
+        if row["status"] != "RUNNING":
+            break
+        time.sleep(0.01)
+    assert row["status"] == "FAILED" and row["error_message"] and row["finished_at"]
+    assert "RuntimeError" in caplog.text and f"run_id={run}" in caplog.text
+    assert marker not in caplog.text + str(row)
+
+
+@pytest.fixture
+def morning(monkeypatch):
+    start = db.datetime(2026, 12, 16, 8, 50, tzinfo=db.TZ)
+    monkeypatch.setattr(config, "secret", lambda _: "fixture")
+    monkeypatch.setattr(ths, "calendar", lambda: None)
+    monkeypatch.setattr(
+        sentinel.pool, "submit", lambda fn, *args, **kwargs: fn(*args, **kwargs)
+    )
+
+    def tick(seconds):
+        clock = start + sentinel.timedelta(seconds=seconds)
+        monkeypatch.setattr(db, "now", lambda: clock)
+        monkeypatch.setattr(sentinel, "now", db.now)
+        sentinel.tick()
+        with db.db() as c:
+            return [
+                r[0]
+                for r in c.execute(
+                    "select status from system_job_logs where job_name='job_ex_dividend_adjust' and trade_date=? order by id",
+                    (db.today(),),
+                )
+            ]
+
+    return tick
+
+
+def test_adjust_retry(client, morning, monkeypatch):
+    post(client)
+    calls = []
+
+    def download(dataset):
+        calls.append(dataset)
+        if len(calls) == 1:
+            raise ValueError
+        with db.market() as m:
+            m.execute(
+                "insert into adjustment_factors values (?,?,0.2,1,0,0)", [TH, DAY]
+            )
+
+    monkeypatch.setattr(ths, "download", download)
+    assert morning(0) == morning(59) == ["WARN"]
+    assert morning(60) == morning(1800) == ["WARN", "SUCCESS"]
+    assert calls == ["adjustment-factors"] * 2
+    with db.db() as c:
+        assert ledger.position(c, CODE)["total_shares"] == 2000
+        assert len(db.rows(c, "select * from corporate_action_adjustments")) == 1
+
+
+def test_retry_budget_and_ops(morning, monkeypatch):
+    sent = []
+    with db.db(True) as c:
+        db.update(
+            c, "system_settings", dict(dingtalk_webhook_url="https://example.invalid")
+        )
+    monkeypatch.setattr(config, "ding", lambda *args: sent.append(args) or True)
+
+    def unavailable(dataset):
+        if db.now().minute == 51:
+            raise RuntimeError
+        raise ValueError
+
+    monkeypatch.setattr(ths, "download", unavailable)
+    assert morning(0) == morning(59) == ["WARN"]
+    assert morning(60) == morning(359) == ["WARN", "FAILED"]
+    assert not sent
+    assert morning(360) == morning(1259) == ["WARN", "FAILED", "WARN"]
+    assert len(sent) == 1 and "job_ex_dividend_adjust" in sent[0][-1]
+    assert morning(1260) == morning(3600) == ["WARN", "FAILED", "WARN", "WARN"]
+    assert morning(86400) == ["WARN"]
+    with db.db() as c:
+        assert db.rows(c, "select signal_type,push_status from alert_logs") == [
+            dict(signal_type="OPS_JOB_FAILED", push_status="DELIVERED")
+        ]
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("tier", ["TOP_PICK", "NEAR_MISS"])
+def test_red_dashboard_and_poll(client, monkeypatch, tier):
+    run = funnel.begin({})
+    funnel.lock.release()
+    with db.db(True) as c:
+        db.update(c, "funnel_runs", dict(status="SUCCESS"), "id=?", run["id"])
+        db.insert(
+            c,
+            "funnel_candidates",
+            dict(
+                run_id=run["id"],
+                trade_date=DAY,
+                code=CODE,
+                thscode=TH,
+                name="贵州茅台",
+                board="MAIN",
+                source="SYSTEM",
+                pattern_type="PULLBACK",
+                tier=tier,
+                latest_close="10",
+                buy_low="9",
+                buy_high="11",
+                rr_ratio="2.30",
+            ),
+        )
+        funnel.save_temp(c, db.settings(c), temp() | dict(limit_down_count=35))
+        assert bool(sentinel.watch(c)) == (tier == "TOP_PICK")
+    data = client.get(API + "/dashboard").json()["data"]
+    assert (
+        data["candidateEmptyReason"] == "MARKET_RED"
+        and data["topCandidates"][0]["tier"] == tier
+    )
+    monkeypatch.setattr(sentinel, "router", Router())
+    monkeypatch.setattr(ths, "snapshot", lambda codes: {TH: ("10", "0")})
+    monkeypatch.setattr(
+        ths,
+        "items",
+        lambda *a, **kw: [
+            dict(thscode=i, last_price=10, price_change_ratio_pct=0) for i in ths.BROAD
+        ],
+    )
+    monkeypatch.setattr(ths, "get", lambda *args: dict(pagination=dict(total=35)))
+    monkeypatch.setattr(
+        sentinel.pool, "submit", lambda fn, *args, **kwargs: fn(*args, **kwargs)
+    )
+    assert sentinel.poll(True) == int(tier == "TOP_PICK")
+    with db.db() as c:
+        assert funnel.snapshot(c)["snapshot_phase"] == "INTRADAY"
+        assert not db.rows(c, "select * from alert_logs where signal_type='LOW_BUY'")
+
+
+def test_restart_with_persisted_failures(morning, monkeypatch):
+    sent = []
+    with db.db(True) as c:
+        db.update(
+            c, "system_settings", dict(dingtalk_webhook_url="https://example.invalid")
+        )
+        for minute in ("40", "41", "46"):
+            db.insert(
+                c,
+                "system_job_logs",
+                dict(
+                    job_name="job_ex_dividend_adjust",
+                    trade_date=DAY,
+                    status="FAILED",
+                    created_at=f"{DAY}T00:{minute}:00Z",
+                ),
+            )
+    monkeypatch.setattr(config, "ding", lambda *args: sent.append(args) or True)
+    monkeypatch.setattr(ths, "download", lambda _: None)
+    assert morning(0) == morning(659) == ["FAILED"] * 3
+    assert len(sent) == 1
+    assert morning(660) == morning(1800) == ["FAILED"] * 3 + ["SUCCESS"]
+    assert len(sent) == 1
