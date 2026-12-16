@@ -131,3 +131,15 @@ export const tone = (x: unknown) =>
   Number(x) > 0 ? "up" : Number(x) < 0 ? "down" : "muted";
 export const signed = (x: unknown, unit = "") =>
   x == null ? "—" : (Number(x) > 0 ? "+" : "") + x + unit;
+const formatter = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Shanghai",
+  dateStyle: "short",
+  timeStyle: "medium",
+});
+export function timestamp(raw: string) {
+  const iso = raw.replace(" ", "T");
+  const instant = new Date(
+    /(Z|[+-]\d{2}:?\d{2})$/i.test(iso) ? iso : iso + "+08:00",
+  );
+  return Number.isNaN(+instant) ? "—" : formatter.format(instant);
+}

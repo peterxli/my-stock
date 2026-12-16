@@ -15,6 +15,7 @@ const {
   error,
   retry,
 } = resource(() => api("getLatestFunnelRun"));
+const { data: settings } = resource(() => api("getSettings"));
 const desk = useDesk(),
   code = ref(""),
   input = ref<HTMLInputElement>(),
@@ -44,6 +45,9 @@ const rows = computed(() =>
   [...(data.value?.items ?? [])].sort(
     (a, b) => sortedRatio(b.rrRatio) - sortedRatio(a.rrRatio),
   ),
+);
+const visibleRows = computed(() =>
+  rows.value.filter((c) => near.value || c.tier !== "NEAR_MISS"),
 );
 const filters = computed(() => ({
   sectors: Object.fromEntries(
@@ -128,7 +132,7 @@ function exportAll() {
               "全市场",
               "① 硬性排雷",
               "② 热点形态 + 自选",
-              "③ Kronos 盈亏比 ≥ 2.0",
+              "③ Kronos 盈亏比 ≥ " + (settings?.minRrRatio || "—"),
               "④ 最终候选",
             ][i]
           }}<strong>{{ n }}</strong>
@@ -189,7 +193,7 @@ function exportAll() {
           v-model="draft.minRrOnly"
           true-value="1"
           false-value=""
-        />盈亏比 ≥ 2.0</label
+        />仅看盈亏比 ≥ {{ settings?.minRrRatio || "—" }}</label
       ><button class="primary">查询</button
       ><button type="button" @click="reset">重置</button
       ><button type="button" :disabled="conflict" @click="exportAll">
@@ -228,10 +232,7 @@ function exportAll() {
           </tr>
         </thead>
         <tbody>
-          <tr
-            v-for="c in rows.filter((c) => near || c.tier !== 'NEAR_MISS')"
-            :key="c.id"
-          >
+          <tr v-for="c in visibleRows" :key="c.id">
             <td data-label="股票">
               <RouterLink :to="'/stock/' + c.code"
                 >{{ c.name }} {{ c.code }}</RouterLink
@@ -277,15 +278,14 @@ function exportAll() {
         </tbody>
       </table>
     </div>
-    <p v-if="data && !rows.some((c) => c.tier !== 'NEAR_MISS' || near)">
-      暂无匹配的精选股
-    </p>
+    <p v-if="data && !visibleRows.length">暂无匹配的精选股</p>
     <Pager
       v-if="data"
       v-model:page="page"
       v-model:size="size"
       :pages
       :total="data.total"
+      :visible="visibleRows.length"
     />
   </section>
 </template>

@@ -2,6 +2,11 @@
 import { createApp, h, type Component, type App } from "vue";
 import { createPinia } from "pinia";
 import { vi, it, expect, afterEach, beforeEach } from "vitest";
+import Portfolio from "../src/Portfolio.vue";
+import {
+  routeLocationKey,
+  type RouteLocationNormalizedLoaded,
+} from "vue-router";
 import Home from "../src/Home.vue";
 import Screener from "../src/Screener.vue";
 import Trade from "../src/Trade.vue";
@@ -35,6 +40,7 @@ async function render(
   vi.stubGlobal("fetch", fn);
   app = createApp({ render: () => h(view, props) });
   app
+    .provide(routeLocationKey, { params: {} } as RouteLocationNormalizedLoaded)
     .use(createPinia())
     .component("RouterLink", { template: "<div/>", render: () => h("div") });
   app.mount(root);
@@ -65,6 +71,7 @@ it("红灯防守默认折叠", async () => {
     dashboard: {
       ...dashboard,
       temperature: { level: "RED", suggestedPosMin: 0, suggestedPosMax: 20 },
+      candidateEmptyReason: "MARKET_RED",
       topCandidates: [{ tier: "TOP_PICK", name: "隐藏候选" }],
     },
   });
@@ -75,6 +82,7 @@ it("红灯防守默认折叠", async () => {
   root.querySelector<HTMLButtonElement>(".danger button")!.click();
   await flush();
   expect(root.textContent).toContain("隐藏候选");
+  expect(root.textContent).toContain("红灯防守参考 · 不触发盘中低吸推送");
 });
 it("漏斗冷启动", async () => {
   await render(Screener, {
@@ -233,4 +241,123 @@ it("黄灯及无达标候选", async () => {
     "震荡期仅保留高安全垫回调低吸标的，建议总仓位不超 50%",
   );
   expect(root.textContent).toContain("今日无高胜算机会，建议观望");
+});
+it("建议仓位上限缺失时不提示超限", async () => {
+  await render(Portfolio, {
+    "portfolio/overview": {
+      positionRatioPct: "5.00",
+      suggestedPosMaxPct: null,
+      overPositionWarning: true,
+      positions: [],
+    },
+    "portfolio/trades": { items: [], total: 0 },
+  });
+  expect(root.textContent).toContain("5.00% / —");
+  expect(root.textContent).not.toContain("仓位已超限");
+});
+it("红灯空候选展开", async () => {
+  await render(Home, {
+    dashboard: {
+      ...dashboard,
+      temperature: { level: "RED" },
+      candidateEmptyReason: "MARKET_RED",
+    },
+  });
+  root.querySelector<HTMLButtonElement>(".danger button")!.click();
+  await flush();
+  expect(root.textContent).toContain("红灯防守期已跳过新买点推荐");
+});
+it("按设置展示盈亏比并仅统计可见行", async () => {
+  await render(Screener, {
+    settings: { minRrRatio: "3.25" },
+    "screener/candidates": {
+      items: [
+        { tier: "TOP_PICK", id: 1 },
+        { tier: "NEAR_MISS", id: 2 },
+      ],
+      total: 51,
+    },
+  });
+  expect(root.textContent).toContain("仅看盈亏比 ≥ 3.25");
+  expect(root.textContent).toContain("本页共 1 条");
+  expect(root.textContent).toContain("检索总数 51");
+  root.querySelector<HTMLInputElement>(".my-3 input")!.click();
+  await flush();
+  expect(root.textContent).toContain("本页共 2 条");
+});
+it.each([
+  ["150", "10"],
+  ["0", "10"],
+  ["-100", "10"],
+  ["100.5", "10"],
+  ["100", "0"],
+  ["100", "-2"],
+])("买入 %s 股价格 %s 取消防抖且不请求预览", async (shares, price) => {
+  HTMLDialogElement.prototype.showModal = vi.fn();
+  const fetch = await render(
+    Trade,
+    { "portfolio/overview": { positions: [] }, settings: {} },
+    {
+      order: {
+        side: "BUY",
+        seed: {
+          code: "600001",
+          suggestedShares: 100,
+          latestClose: "10",
+          stopLossPrice: "9",
+          targetPrice: "12",
+        },
+      },
+    },
+  );
+  for (const [selector, value] of [
+    ["input[type=number]", shares],
+    ["input[inputmode=decimal]", price],
+  ]) {
+    const input = root.querySelector<HTMLInputElement>(selector)!;
+    input.value = value;
+    input.dispatchEvent(new Event("input"));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 240));
+  expect(root.textContent).toContain(
+    +price <= 0
+      ? "请填写大于 0 的成交价格"
+      : "A 股买入股数必须为 100 股的整数倍",
+  );
+  expect(fetch.mock.calls.some(([url]) => url.includes("fee-preview"))).toBe(
+    false,
+  );
+});
+it("无效股数忽略已在途的旧预览", async () => {
+  HTMLDialogElement.prototype.showModal = vi.fn();
+  const fetch = await render(
+    Trade,
+    { "portfolio/overview": { positions: [] }, settings: {} },
+    {
+      order: {
+        side: "BUY",
+        seed: {
+          code: "600001",
+          latestClose: "10",
+          stopLossPrice: "9",
+          targetPrice: "12",
+        },
+      },
+    },
+  );
+  let finish!: (r: Response) => void;
+  fetch.mockImplementationOnce(
+    () =>
+      new Promise<Response>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+  const input = root.querySelector<HTMLInputElement>("input[type=number]")!;
+  input.value = "150";
+  input.dispatchEvent(new Event("input"));
+  finish(Response.json({ code: "OK", data: { grossAmount: "999.99" } }));
+  await flush();
+  expect(root.textContent).not.toContain("999.99");
+  expect(root.textContent).toContain("100 股的整数倍");
 });

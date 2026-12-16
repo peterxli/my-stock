@@ -41,9 +41,9 @@ onMounted(() => modal.value?.showModal());
 function pick(seed: Seed, side: TradeSide = f.value.side) {
   const p = data.value?.[0].positions.find((x) => x.code === seed.code);
   name.value = seed.name ?? p?.name;
+  errors.value = {};
   f.value = prefill(seed, side, p);
   trailing.value = p?.trailingEnabled ?? false;
-  errors.value = {};
   auto.value = !p && !seed.stopLossPrice && !seed.targetPrice;
   defaults();
 }
@@ -71,6 +71,17 @@ watch(
     feeError.value = "";
     delete f.value.totalFeeOverride;
     const { side, price, shares } = f.value;
+    if (!risk && side === "BUY") {
+      const fields = validate(f.value, holding.value);
+      for (const key of ["price", "shares"]) {
+        if (fields[key]) errors.value[key] = fields[key];
+        else delete errors.value[key];
+      }
+      if (fields.price || fields.shares) {
+        delete errors.value.form;
+        return;
+      }
+    }
     if (risk || !cash(price) || !Number.isSafeInteger(shares) || shares < 1)
       return;
     let active = true;

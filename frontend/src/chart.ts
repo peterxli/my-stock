@@ -134,9 +134,9 @@ export function options(s: StockDetailDto, dark: boolean) {
           : y
             ? [
                 y.date,
-                "乐观上轨 " + y.upperBand,
-                "预测中位 " + y.medianClose,
-                "风险下轨 " + y.lowerBand,
+                "乐观上轨 " + y.upperBand.toFixed(2),
+                "预测中位 " + y.medianClose.toFixed(2),
+                "风险下轨 " + y.lowerBand.toFixed(2),
               ].join("\n")
             : "";
       },

@@ -1,18 +1,14 @@
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { format } from "prettier";
 import { parse } from "yaml";
 const {
+  info,
   paths,
   components: { schemas },
 } = parse(
-  execFileSync(
-    "git",
-    [
-      "show",
-      "8aad4cb6ef7a1312b7e1aa1637e4e80cdb843936:docs/architecture/openapi.yaml",
-    ],
-    { encoding: "utf8" },
+  fs.readFileSync(
+    new URL("../docs/architecture/openapi.yaml", import.meta.url),
+    "utf8",
   ),
 );
 function type(v) {
@@ -37,7 +33,9 @@ function type(v) {
   );
 }
 let output =
-  "// Generated from OpenAPI v1.0.1 by generate.mjs\n" +
+  "// Generated from OpenAPI v" +
+  info.version +
+  " by generate.mjs\n" +
   Object.entries(schemas)
     .map(([k, v]) => "export type " + k + "=" + type(v))
     .join("\n");

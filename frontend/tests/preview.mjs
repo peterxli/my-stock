@@ -1,15 +1,10 @@
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
 import { parse } from "yaml";
 const schemas = parse(
-  execFileSync(
-    "git",
-    [
-      "show",
-      "8aad4cb6ef7a1312b7e1aa1637e4e80cdb843936:docs/architecture/openapi.yaml",
-    ],
-    { encoding: "utf8" },
+  readFileSync(
+    new URL("../../docs/architecture/openapi.yaml", import.meta.url),
+    "utf8",
   ),
 ).components.schemas;
 function sample(s) {
@@ -173,12 +168,19 @@ const settings = {
 };
 const payloads = {
   dashboard: {
-    temperature,
+    temperature: process.env.RED_FIXTURE
+      ? {
+          ...temperature,
+          level: "RED",
+          levelLabel: "防守期",
+          plainSummary: "防守期",
+        }
+      : temperature,
     sentinel,
     positions,
     topCandidates,
     nearMissCount: 0,
-    candidateEmptyReason: null,
+    candidateEmptyReason: process.env.RED_FIXTURE ? "MARKET_RED" : null,
   },
   "screener/runs/latest": {
     ...sample("FunnelRunDto"),

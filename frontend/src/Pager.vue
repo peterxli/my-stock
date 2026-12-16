@@ -1,11 +1,15 @@
 <script setup lang="ts">
 const page = defineModel<number>("page", { required: true }),
   size = defineModel<50 | 200>("size", { required: true });
-defineProps<{ pages: number; total: number }>();
+defineProps<{ pages: number; total: number; visible?: number }>();
 </script>
 <template>
   <div class="row mt-3">
-    <small>共 {{ total }} 条</small
+    <small v-if="visible != null"
+      >本页共 {{ visible }} 条<span v-if="pages > 1">
+        · 含观察股检索总数 {{ total }}</span
+      ></small
+    ><small v-else>共 {{ total }} 条</small
     ><select v-model="size" aria-label="每页条数">
       <option :value="50">50 条</option>
       <option :value="200">200 条</option></select

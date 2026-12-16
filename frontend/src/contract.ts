@@ -1,4 +1,4 @@
-// Generated from OpenAPI v1.0.1 by generate.mjs
+// Generated from OpenAPI v1.0.2 by generate.mjs
 export type ErrorFieldDetail = { field: string; message: string };
 export type ErrorResponse = {
   code: string;
@@ -421,7 +421,7 @@ export type PortfolioOverviewDto = {
   totalUnrealizedPnlPct: string;
   totalRealizedNetPnl: string;
   positionRatioPct: string;
-  suggestedPosMaxPct: number;
+  suggestedPosMaxPct: number | null;
   overPositionWarning: boolean;
   positions: PortfolioPositionDto[];
 };

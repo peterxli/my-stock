@@ -90,8 +90,7 @@ function run() {
       <div class="wide">
         <b>{{ t.plainSummary }}</b>
         <div class="row mt-2">
-          <small>{{ t.tradeDate }}</small
-          ><span :class="tone(t.shChangePct)"
+          <small>{{ t.tradeDate }}</small><span :class="tone(t.shChangePct)"
             >上证 {{ signed(t.shChangePct, "%") }}</span
           ><span :class="tone(t.hs300ChangePct)"
             >沪深 300 {{ signed(t.hs300ChangePct, "%") }}</span
@@ -114,14 +113,17 @@ function run() {
     </p>
     <div v-if="red" class="danger">
       当前市场温度为「红灯·防守期」，系统已自动暂停推送新买点，仅专注保护现有持仓
-      <button @click="expanded = !expanded">
+      <button :aria-expanded="expanded" @click="expanded = !expanded">
         {{ expanded ? "收起" : "仍要查看候选参考" }}
       </button>
     </div>
-    <p v-if="!picks.length" class="panel">
+    <p v-if="red && expanded && picks.length" class="hint">
+      红灯防守参考 · 不触发盘中低吸推送
+    </p>
+    <p v-if="(!red || expanded) && !picks.length" class="panel">
       {{
         red
-          ? "今日大盘处于「红灯防守期」，系统主动空仓休息，不推荐新买点"
+          ? "红灯防守期已跳过新买点推荐"
           : d.candidateEmptyReason === "NOT_RUN_YET"
             ? cn("NOT_RUN_YET")
             : d.topCandidates.length
@@ -133,8 +135,9 @@ function run() {
       <article v-for="c in picks" :key="c.id">
         <div class="row">
           <h3>{{ c.name }}</h3>
-          <small>{{ c.code }}</small
-          ><b class="tag BLUE ml-auto">盈亏比 {{ c.rrRatio ?? "—" }}</b>
+          <small>{{ c.code }}</small><b class="tag BLUE ml-auto"
+            >盈亏比 {{ c.rrRatio ?? "—" }}</b
+          >
         </div>
         <div class="row">
           <span class="tag">{{ c.sectorName }} · {{ cn(c.board) }}</span

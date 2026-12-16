@@ -1,6 +1,6 @@
 # 观澜 · A 股工作台
 
-Phase 1 前端，分支基线 `728b5d70c97b3518d0dce7d247a8374946eb651a`。按协调者指定的 `8aad4cb6ef7a1312b7e1aa1637e4e80cdb843936:docs/architecture/openapi.yaml` v1.0.1 生成客户端，未合并主分支。生成器和契约测试通过 git show 读取该对象，浅克隆需保留这个提交。
+Phase 1 前端使用 OpenAPI v1.0.2。生成器与预览夹具均按脚本位置读取本地 `../docs/architecture/openapi.yaml`（相对 frontend），无需 Git 历史。契约变更后运行 `node generate.mjs` 并检查 `src/contract.ts`。
 
 ## 开发与检查
 
@@ -36,9 +36,9 @@ npm run dev
 
 ## 检查证据与边界
 
-- 2026-12-16 本地 npm ci、vue-tsc、Vitest 46 项、Vite 6 构建通过。覆盖枚举、颜色、K 线和预测通道、T+1、整手与零股、止损确认、费率预览、板块、地址、冷启动渲染、简报联动、分页导出参数和配置错误脱敏。
-- npm audit 高危及严重均为 0。固定 ECharts 5 有一项中危 GHSA-fgmj-fm8m-jvvx，采用画布与 richText 提示框，未升级至契约外的 ECharts 6。Gitleaks 扫描源码、测试及构建目录无命中。
-- 运行 node tests/preview.mjs 启动仅监听 127.0.0.1:46173 的独立测试服务。用 Orca 打开该地址的专用标签，执行 `node tests/viewport.mjs <browserPageId>`。它切换主题和视口，逐页检查文档宽度、控制台、图表画布及记账弹窗。夹具数据仅由测试服务提供，未导入应用。检查后关闭测试标签和服务。
-- 1440×900 和 375×812，浅深各测 7 条路由，28 张截图在当前工作树 frontend/coverage/evidence，结果在 frontend/coverage/viewport.log。文件由仓库既有规则忽略，可用上述命令重建。
+- 2026-12-16 本地 npm ci、vue-tsc、Vitest 57 项、Vite 6 构建通过。覆盖枚举、颜色、K 线和预测通道、T+1、整手与零股、止损确认、费率预览、板块、地址、冷启动渲染、简报联动、分页导出参数和配置错误脱敏。
+- npm audit 高危及严重均为 0。固定 ECharts 5 有一项中危 GHSA-fgmj-fm8m-jvvx，采用画布与 richText 提示框，未升级至契约外的 ECharts 6。
+- 构建后运行 `node tests/preview.mjs` 启动仅监听 127.0.0.1:46173 的独立测试服务。用 Orca 打开该地址的专用标签，执行 `node tests/viewport.mjs <browserPageId>`。它切换主题和视口，逐页检查文档宽度、控制台、图表画布及记账弹窗。夹具数据仅由测试服务提供，未导入应用。检查后关闭测试标签和服务。
+- 运行 `RED_FIXTURE=1 node tests/preview.mjs` 可复核红灯与 MARKET_RED 同时返回候选的场景。1440×900 和 375×812 下检查默认折叠、展开候选及警报筛选。无时区警报按上海本地时间解释。选股页按可见行计数，跨页另列后端总数，分页和导出保留后端筛选语义。
 - 这些是契约夹具检查。未验证真实后端、交易日历、全量跨页排序、真实 Excel 流、推理效果、推送、主机同步、备份恢复和首屏性能指标。未发送真实钉钉消息。真实全栈 E2E 由 Phase 1 守门员执行。
 - 模拟仓为只读概览，回测提供快速纪律模式的日期提交和任务列表。三曲线、模拟重置、双模式详细参数、回测进度与逐笔复盘留给 Phase 2。signalType 是开放字符串，已映射 schema 中的信号，对新增运维或简报类型采用中文分类兜底。

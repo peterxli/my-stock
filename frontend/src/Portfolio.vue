@@ -112,19 +112,30 @@ function submit() {
             已实现净盈亏: o.totalRealizedNetPnl,
           }"
         >
-          <small>{{ k }}</small
-          ><strong :class="k.includes('盈亏') ? tone(x) : ''"
+          <small>{{ k }}</small><strong
+            :class="k.includes('盈亏') ? tone(x) : ''"
             >{{ x }}
             <em v-if="k === '总浮盈亏'"
               >{{ o.totalUnrealizedPnlPct }}%</em
             ></strong
           >
         </div>
-        <div :class="{ hint: o.overPositionWarning }">
+        <div
+          :class="{
+            hint: o.suggestedPosMaxPct != null && o.overPositionWarning,
+          }"
+        >
           <small>总仓位 / 建议上限</small
           ><strong
-            >{{ o.positionRatioPct }}% / {{ o.suggestedPosMaxPct }}%</strong
-          >{{ o.overPositionWarning ? "仓位已超限" : "" }}
+            >{{ o.positionRatioPct }}% /
+            {{
+              o.suggestedPosMaxPct == null ? "—" : o.suggestedPosMaxPct + "%"
+            }}</strong
+          >{{
+            o.suggestedPosMaxPct != null && o.overPositionWarning
+              ? "仓位已超限"
+              : ""
+          }}
         </div>
       </section>
       <Positions :items="o.positions"

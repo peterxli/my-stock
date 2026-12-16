@@ -1,6 +1,7 @@
+import { timestamp } from "../src/labels";
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { parse } from "yaml";
-import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { api, Fault } from "../src/api";
 import {
   cn,
@@ -29,13 +30,9 @@ import {
   webhookError,
 } from "../src/rules";
 const spec = parse(
-  execFileSync(
-    "git",
-    [
-      "show",
-      "8aad4cb6ef7a1312b7e1aa1637e4e80cdb843936:docs/architecture/openapi.yaml",
-    ],
-    { encoding: "utf8" },
+  readFileSync(
+    new URL("../../docs/architecture/openapi.yaml", import.meta.url),
+    "utf8",
   ),
 );
 const tradeDate = "2025-12-16";
@@ -214,7 +211,9 @@ it.each([false, true])("预测通道、均线与红阳绿阴 %s", (dark) => {
   expect(series[5].data[1] + series[6].data[1]).toBe(12);
   expect(series[6].areaStyle?.opacity).toBe(0.2);
   expect(xAxis[0].data).toHaveLength(9);
-  expect(tooltip.formatter([{ dataIndex: 1 }])).toContain("乐观上轨 12");
+  expect(tooltip.formatter([{ dataIndex: 1 }])).toContain(
+    "乐观上轨 12.00\n预测中位 11.00\n风险下轨 9.00",
+  );
   expect(series[8].type).toBe("bar");
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -283,4 +282,9 @@ it("配置异常不回显服务消息和字段中的敏感内容", async () => {
     message: "请核对输入内容",
     fields: { llmApiKeyPlain: "请核对此项设置" },
   });
+});
+
+it("警报时间转上海跨日且保留本地无时区时间", () => {
+  expect(timestamp("2026-12-15T18:09:01.567Z")).toBe("2026-12-16 02:09:01");
+  expect(timestamp("2026-12-16 02:09:01")).toBe("2026-12-16 02:09:01");
 });

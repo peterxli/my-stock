@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { ref, nextTick, reactive, watch } from "vue";
+import { computed, ref, nextTick, reactive, watch } from "vue";
 import { api, resource, useDesk, poll, date, download } from "./api";
-import { cn, signals, pushes, levels } from "./labels";
+import { timestamp, cn, signals, pushes, levels } from "./labels";
 import type { AlertItemDto, SentinelControlRequest } from "./contract";
 import { listing } from "./list";
 import Sentinel from "./Sentinel.vue";
@@ -13,10 +13,21 @@ const desk = useDesk(),
   dialog = ref<HTMLDialogElement>();
 const status = resource(() => api("getSentinelStatus")),
   s = status.data;
-const filters = reactive({
-    levels,
-    signalTypes: { ...signals } as Record<string, string>,
-    pushStatuses: pushes,
+const signalNames = reactive<Record<string, string>>({ ...signals });
+const filters = computed(() => {
+    const groups = new Map<string, string[]>();
+    for (const [code, label] of Object.entries(signalNames)) {
+      const codes = groups.get(label) ?? [];
+      codes.push(code);
+      groups.set(label, codes);
+    }
+    return {
+      levels,
+      signalTypes: Object.fromEntries(
+        [...groups].map(([label, codes]) => [codes.join(","), label]),
+      ),
+      pushStatuses: pushes,
+    };
   }),
   titles = {
     levels: "警报级别",
@@ -51,10 +62,10 @@ const {
 watch(data, (d) => {
   for (const a of d?.items ?? [])
     if (
-      !Object.hasOwn(filters.signalTypes, a.signalType) &&
+      !Object.hasOwn(signalNames, a.signalType) &&
       /^[A-Z_0-9]+$/.test(a.signalType)
     )
-      filters.signalTypes[a.signalType] = cn(a.signalType);
+      signalNames[a.signalType] = cn(a.signalType);
 });
 poll(30000, () => {
   if (!loading.value && !status.loading.value) {
@@ -135,14 +146,6 @@ function preview(a: AlertItemDto) {
         placeholder="代码 / 名称 / 建议"
         aria-label="关键字"
       />
-      <select
-        v-for="(opts, k) in filters"
-        v-model="draft[k]"
-        :aria-label="titles[k]"
-      >
-        <option value="">{{ titles[k] }}</option>
-        <option v-for="(v, key) in opts" :value="key">{{ v }}</option>
-      </select>
       <button class="primary">查询</button
       ><button type="button" @click="reset">重置</button
       ><button
@@ -182,7 +185,7 @@ function preview(a: AlertItemDto) {
             <td data-label="标的">
               <RouterLink v-if="a.code" :to="'/stock/' + a.code"
                 >{{ a.name }} {{ a.code }}</RouterLink
-              ><small>{{ a.triggeredAt }}</small>
+              ><small>{{ timestamp(a.triggeredAt) }}</small>
             </td>
             <td data-label="级别">
               <span :class="['tag', a.level]">{{ levels[a.level] }}</span>
