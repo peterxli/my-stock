@@ -149,9 +149,14 @@ def closing(m, s, day, limits):
             }
         )
     totals = m.execute(
-        "select trade_date,sum(turnover::decimal(23,2)) from daily_bars where trade_date<=? and right(thscode,2) in ('SH','SZ') group by 1 order by 1 desc limit 6",
-        [day],
+        "select trade_date,sum(turnover::decimal(23,2)) from daily_bars where trade_date between ?::date - 30 and ? and right(thscode,2) in ('SH','SZ') group by 1 order by 1 desc limit 6",
+        [day, day],
     ).fetchall()
+    if len(totals) < 6:
+        totals = m.execute(
+            "select trade_date,sum(turnover::decimal(23,2)) from daily_bars where trade_date<=? and right(thscode,2) in ('SH','SZ') group by 1 order by 1 desc limit 6",
+            [day],
+        ).fetchall()
     if len(totals) < 6 or str(totals[0][0]) != day:
         return None
     up, down, count = m.execute(
@@ -286,6 +291,8 @@ def _batch_bars(m, thscodes, day, n=120):
     unique = list(dict.fromkeys(thscodes))
     if not unique:
         return {}
+    need = n + 59
+    lookback_days = max(540, need * 3)
     result = {}
     for group in batched(unique, 64):
         codes = list(group)
@@ -294,12 +301,15 @@ def _batch_bars(m, thscodes, day, n=120):
         for b in rows(
             m,
             """select thscode,trade_date as date,open,high,low,close,volume,turnover
-            from daily_bars where trade_date<=? and thscode in (select unnest(?::varchar[]))
+            from daily_bars where trade_date between ?::date - cast(? as integer) and ?
+              and thscode in (select unnest(?::varchar[]))
             qualify row_number() over(partition by thscode order by trade_date desc)<=?
             order by thscode,trade_date""",
             day,
+            lookback_days,
+            day,
             codes,
-            n + 59,
+            need,
         ):
             history[b.pop("thscode")].append(b)
         min_date = min(

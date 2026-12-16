@@ -2,6 +2,8 @@ import json
 import os
 import re
 import sqlite3
+import threading
+import time
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP
@@ -56,17 +58,64 @@ def db(write=False):
         yield c
 
 
+_MARKET_INGEST_ACTIVE = threading.Event()
+_MARKET_INGEST_LOCK = threading.Lock()
+_MARKET_INGEST_DEPTH = 0
+
+
+def is_market_ingesting() -> bool:
+    return _MARKET_INGEST_ACTIVE.is_set()
+
+
+@contextmanager
+def market_ingest_guard():
+    global _MARKET_INGEST_DEPTH
+    with _MARKET_INGEST_LOCK:
+        _MARKET_INGEST_DEPTH += 1
+        _MARKET_INGEST_ACTIVE.set()
+    try:
+        yield
+    finally:
+        with _MARKET_INGEST_LOCK:
+            _MARKET_INGEST_DEPTH = max(0, _MARKET_INGEST_DEPTH - 1)
+            if _MARKET_INGEST_DEPTH == 0:
+                _MARKET_INGEST_ACTIVE.clear()
+
+
+def connect_duckdb(path, config, retries=20, delay=0.25):
+    for attempt in range(retries + 1):
+        try:
+            return duckdb.connect(str(path), config=config)
+        except duckdb.IOException as exc:
+            if "lock" not in str(exc).lower() or attempt >= retries:
+                raise
+            time.sleep(delay)
+
+
 def market():
-    return duckdb.connect(
-        str(data() / "market.duckdb"), config={"threads": 2, "memory_limit": "180MB"}
-    )
+    tmp_dir = data() / ".duckdb_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    config = {
+        "threads": int(os.getenv("MY_STOCK_DUCKDB_THREADS", "2")),
+        "memory_limit": os.getenv("MY_STOCK_DUCKDB_MEMORY_LIMIT", "180MB"),
+        "preserve_insertion_order": False,
+        "temp_directory": str(tmp_dir),
+    }
+    return connect_duckdb(data() / "market.duckdb", config=config)
+
+
+_DEFAULT_MARKET = market
+
+
+def init_market(m):
+    m.execute(OLAP[OLAP.index("\n") :])
 
 
 def init():
     with db() as c:
         c.executescript(SQL)
     with market() as m:
-        m.execute(OLAP[OLAP.index("\n") :])
+        init_market(m)
 
 
 def rows(c, q, *args):

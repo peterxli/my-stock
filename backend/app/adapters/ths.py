@@ -1,5 +1,10 @@
+import json
 import logging
+import os
 import re
+import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -11,6 +16,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 
+from app import db as db_mod
 from app.config import secret
 from app.db import TZ, D, StageError, market, money, rows, sanitize
 
@@ -181,7 +187,7 @@ def ingest(m, path, action=False):
         m.execute("begin transaction")
         try:
             m.execute("delete from adjustment_factors")
-            m.execute(
+            row = m.execute(
                 f"""insert or replace into adjustment_factors
                 select
                     cast(thscode as varchar),
@@ -193,7 +199,7 @@ def ingest(m, path, action=False):
                 from read_parquet(?)
                 where thscode is not null and {date_not_null}""",
                 [str(path)],
-            )
+            ).fetchone()
             m.execute("commit")
         except Exception:
             try:
@@ -201,7 +207,8 @@ def ingest(m, path, action=False):
             except Exception:
                 pass
             raise
-        return
+        m.execute("CHECKPOINT")
+        return int(row[0]) if row and row[0] is not None else 0
 
     if "date_ms" in cols:
         date_expr = (
@@ -240,8 +247,18 @@ def ingest(m, path, action=False):
         "and (adjusted = 'none' or adjusted is null)" if "adjusted" in cols else ""
     )
 
-    m.execute(
-        f"""insert or replace into daily_bars
+    bounds = m.execute(
+        f"""select min(year(d)), max(year(d))
+        from (
+            select {date_expr} as d
+            from read_parquet(?)
+            where thscode is not null and {date_not_null}
+        )""",
+        [str(path)],
+    ).fetchone()
+    min_year, max_year = bounds if bounds else (None, None)
+
+    base_sql = f"""insert or replace into daily_bars
         select
             cast(thscode as varchar),
             {date_expr},
@@ -266,10 +283,30 @@ def ingest(m, path, action=False):
           and cast({high_col} as double) > 0
           and cast({low_col} as double) > 0
           and cast({close_col} as double) > 0
-          {adjusted_filter}""",
-        [str(path)],
-    )
+          {adjusted_filter}"""
+
+    rows_ingested = 0
+    if min_year is not None and max_year is not None:
+        if int(max_year) > int(min_year):
+            for yr in range(int(min_year), int(max_year) + 1):
+                row = m.execute(
+                    base_sql
+                    + f" and {date_expr} >= make_date(?, 1, 1)"
+                    + f" and {date_expr} <= make_date(?, 12, 31)",
+                    [str(path), yr, yr],
+                ).fetchone()
+                if row and row[0] is not None:
+                    rows_ingested += int(row[0])
+                m.execute("CHECKPOINT")
+        else:
+            row = m.execute(base_sql, [str(path)]).fetchone()
+            if row and row[0] is not None:
+                rows_ingested = int(row[0])
+            m.execute("CHECKPOINT")
+
     backfill_calendar_from_bars(m)
+    m.execute("CHECKPOINT")
+    return rows_ingested
 
 
 def needs_full_daily_sync(m, day):
@@ -307,6 +344,80 @@ def needs_full_daily_sync(m, day):
     return False
 
 
+def _cleanup_duckdb_tmp(tmp_dir: Path):
+    if not tmp_dir.is_dir():
+        return
+    for entry in tmp_dir.iterdir():
+        try:
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _ingest_in_subprocess(
+    parquet_path: Path, action: bool, stage: str, extra_secrets=()
+):
+    backend_dir = Path(__file__).resolve().parents[2]
+    data_dir = db_mod.data()
+    db_path = data_dir / "market.duckdb"
+    tmp_dir = data_dir / ".duckdb_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    timeout_sec = float(os.getenv("MY_STOCK_DUCKDB_INGEST_TIMEOUT_SEC", "300"))
+    payload = json.dumps(
+        {
+            "db_path": str(db_path),
+            "parquet_path": str(parquet_path),
+            "action": bool(action),
+            "temp_dir": str(tmp_dir),
+        }
+    )
+    with db_mod.market_ingest_guard():
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-B", "-m", "app.workers.parquet_ingest_runner"],
+                cwd=str(backend_dir),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                try:
+                    stdout, stderr = proc.communicate(payload, timeout=timeout_sec)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    detail = sanitize(
+                        f"行情入库子进程超时({timeout_sec:g}s)",
+                        extra_secrets=extra_secrets,
+                    )
+                    _LOG.error("[%s] %s", stage, detail)
+                    raise StageError(stage, detail) from None
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            if proc.returncode != 0:
+                err_text = (stderr or stdout or "").strip()
+                detail = sanitize(
+                    f"行情入库子进程失败(exit={proc.returncode}): {err_text}",
+                    extra_secrets=extra_secrets,
+                )
+                _LOG.error("[%s] %s", stage, detail)
+                raise StageError(stage, detail)
+            lines = [ln for ln in (stdout or "").splitlines() if ln.strip()]
+            if not lines:
+                detail = "行情入库子进程未返回有效结果"
+                _LOG.error("[%s] %s", stage, detail)
+                raise StageError(stage, detail)
+            return json.loads(lines[-1])
+        finally:
+            _cleanup_duckdb_tmp(tmp_dir)
+
+
 def download(kind):
     stage = (
         "eod_sync:adjustment_factors"
@@ -326,14 +437,35 @@ def download(kind):
             with httpx.stream(
                 "GET",
                 url,
-                timeout=httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0),
+                timeout=httpx.Timeout(connect=15.0, read=240.0, write=30.0, pool=15.0),
             ) as res:
                 res.raise_for_status()
-                for chunk in res.iter_bytes():
+                try:
+                    chunks = res.iter_bytes(chunk_size=1024 * 1024)
+                except TypeError:
+                    chunks = res.iter_bytes()
+                for chunk in chunks:
                     f.write(chunk)
             f.flush()
-        with market() as m:
-            ingest(m, str(tmp_path), kind == "adjustment-factors")
+        is_action = kind == "adjustment-factors"
+        use_subprocess = (
+            kind in ("daily-k", "adjustment-factors")
+            and db_mod.market is db_mod._DEFAULT_MARKET
+            and market is db_mod._DEFAULT_MARKET
+        )
+        if use_subprocess:
+            _ingest_in_subprocess(
+                tmp_path,
+                action=is_action,
+                stage=stage,
+                extra_secrets=extra_secrets,
+            )
+        else:
+            market_fn = (
+                market if market is not db_mod._DEFAULT_MARKET else db_mod.market
+            )
+            with market_fn() as m:
+                ingest(m, str(tmp_path), is_action)
     except StageError:
         raise
     except Exception as exc:
@@ -346,6 +478,9 @@ def download(kind):
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
+
+
+_DEFAULT_DOWNLOAD = download
 
 
 def calendar():
@@ -851,8 +986,9 @@ def sync_dumps(day):
             "eod_sync:adjustment_factors", f"{type(exc).__name__}: {exc}"
         ) from None
 
-    with market() as m:
-        backfill_calendar_from_bars(m)
+    if download is not _DEFAULT_DOWNLOAD:
+        with market() as m:
+            backfill_calendar_from_bars(m)
 
 
 def sync_extras(day):
