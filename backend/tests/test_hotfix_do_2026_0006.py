@@ -1,4 +1,7 @@
+import json
 import logging
+import subprocess
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
@@ -6,10 +9,11 @@ from datetime import date
 from pathlib import Path
 
 import httpx
+import psutil
 import pytest
 from test_core import API, CODE, DAY, PREV, TH, fixture_vendor, load_bars, temp
 
-from app import backtest, db, funnel, sentinel
+from app import backtest, db, funnel, main, sentinel
 from app.adapters import ths
 
 
@@ -1164,3 +1168,461 @@ def test_m03_ingest_timestamptz_converts_to_shanghai_date(storage):
             "select thscode, ex_date from adjustment_factors"
         ).fetchone()
         assert adj_row == ("600519.SH", date(2026, 12, 16))
+
+
+def test_r2_multi_year_chunked_ingest_and_idempotent_overwrite(storage):
+    multi_year_path = storage / "ten_year_daily.parquet"
+    empty_path = storage / "empty_daily.parquet"
+
+    with db.market() as m:
+        m.execute("delete from daily_bars")
+        m.execute("delete from trading_calendar")
+        # Seed a stale/truncated historical row that must be overwritten idempotently.
+        m.execute(
+            "insert into daily_bars values ('600519.SH', '2017-06-15', 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)"
+        )
+        # Build synthetic 10-year (2017..2026) Parquet mixing valid rows with NULL/NaN/negative/zero/adjusted rows.
+        m.execute(
+            f"""copy (
+                with yrs as (select unnest(range(2017, 2027)) as yr),
+                valid_rows as (
+                    select
+                        '600519.SH' as thscode,
+                        'none' as adjusted,
+                        (epoch(cast(make_date(yr, 6, 15) as timestamp))::bigint - 28800) * 1000 as date_ms,
+                        (100.0 + yr - 2017)::double as open_price,
+                        (105.0 + yr - 2017)::double as high_price,
+                        (98.0 + yr - 2017)::double as low_price,
+                        (102.0 + yr - 2017)::double as close_price,
+                        10000.0::double as volume,
+                        200000000.0::double as turnover
+                    from yrs
+                    union all
+                    select
+                        '000858.SZ' as thscode,
+                        NULL::varchar as adjusted,
+                        (epoch(cast(make_date(yr, 11, 20) as timestamp))::bigint - 28800) * 1000 as date_ms,
+                        50.0::double, 52.0::double, 49.0::double, 51.0::double,
+                        NULL::double, 80000000.0::double
+                    from yrs
+                ),
+                dirty_rows as (
+                    select * from (values
+                        ('000001.SZ', 'none',    (epoch(timestamp '2018-03-10 00:00:00')::bigint - 28800) * 1000, NULL::double, 11.0::double, 9.0::double, 10.0::double, 100.0::double, 1000.0::double),
+                        ('000002.SZ', 'none',    (epoch(timestamp '2020-04-10 00:00:00')::bigint - 28800) * 1000, 'NaN'::double, 11.0::double, 9.0::double, 10.0::double, 100.0::double, 1000.0::double),
+                        ('000003.SZ', 'none',    (epoch(timestamp '2022-05-10 00:00:00')::bigint - 28800) * 1000, -5.0::double, 11.0::double, 9.0::double, 10.0::double, 100.0::double, 1000.0::double),
+                        ('000004.SZ', 'none',    (epoch(timestamp '2024-06-10 00:00:00')::bigint - 28800) * 1000, 10.0::double, 11.0::double, 0.0::double, 10.0::double, 100.0::double, 1000.0::double),
+                        ('600519.SH', 'forward', (epoch(timestamp '2025-06-15 00:00:00')::bigint - 28800) * 1000, 999.0::double, 999.0::double, 999.0::double, 999.0::double, 100.0::double, 1000.0::double)
+                    ) as d(thscode, adjusted, date_ms, open_price, high_price, low_price, close_price, volume, turnover)
+                )
+                select * from valid_rows
+                union all
+                select * from dirty_rows
+            ) to '{multi_year_path}' (format parquet)"""
+        )
+
+        # Spy wrapper to verify per-year chunked inserts and CHECKPOINT execution.
+        executed_sql = []
+
+        class SpyConn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, sql, params=None):
+                executed_sql.append((sql, params))
+                if params is None:
+                    return self._inner.execute(sql)
+                return self._inner.execute(sql, params)
+
+        rows_ingested = ths.ingest(SpyConn(m), str(multi_year_path), action=False)
+        assert rows_ingested == 20
+
+        yearly_inserts = [
+            (sql, params)
+            for sql, params in executed_sql
+            if "insert or replace into daily_bars" in sql.lower()
+            and "make_date(?, 1, 1)" in sql.lower()
+        ]
+        assert len(yearly_inserts) == 10
+        assert [p[1] for _, p in yearly_inserts] == list(range(2017, 2027))
+        checkpoints = [
+            sql for sql, _ in executed_sql if sql.strip().upper() == "CHECKPOINT"
+        ]
+        assert len(checkpoints) >= 11
+
+        # Verify all 20 valid rows landed, all 5 dirty rows excluded, and stale 2017 row overwritten.
+        total_cnt, min_d, max_d = m.execute(
+            "select count(*), min(trade_date), max(trade_date) from daily_bars"
+        ).fetchone()
+        assert total_cnt == 20
+        assert min_d == date(2017, 6, 15)
+        assert max_d == date(2026, 11, 20)
+        assert m.execute(
+            "select close from daily_bars where thscode='600519.SH' and trade_date='2017-06-15'"
+        ).fetchone() == (102.0,)
+        assert m.execute(
+            "select volume from daily_bars where thscode='000858.SZ' and trade_date='2026-11-20'"
+        ).fetchone() == (0.0,)
+        assert (
+            m.execute(
+                "select count(*) from daily_bars where thscode in ('000001.SZ','000002.SZ','000003.SZ','000004.SZ')"
+            ).fetchone()[0]
+            == 0
+        )
+        # Trading calendar must be backfilled across the full 2017..2026 range.
+        assert m.execute(
+            "select is_open from trading_calendar where trade_date='2017-06-15'"
+        ).fetchone() == (True,)
+        assert m.execute(
+            "select is_open from trading_calendar where trade_date='2017-06-16'"
+        ).fetchone() == (False,)
+        assert m.execute(
+            "select is_open from trading_calendar where trade_date='2026-11-20'"
+        ).fetchone() == (True,)
+
+        # Empty Parquet must succeed without error.
+        m.execute(
+            f"""copy (
+                select '600519.SH'::varchar as thscode,
+                       0::bigint as date_ms,
+                       10.0::double as open_price, 11.0::double as high_price,
+                       9.0::double as low_price, 10.5::double as close_price,
+                       100.0::double as volume, 1000.0::double as turnover
+                where false
+            ) to '{empty_path}' (format parquet)"""
+        )
+        assert ths.ingest(m, str(empty_path), action=False) == 0
+
+
+def test_r2_subprocess_isolated_parquet_ingest_daily_and_adj(storage, monkeypatch):
+    daily_path = storage / "subproc_daily.parquet"
+    adj_path = storage / "subproc_adj.parquet"
+    d1_ms = ths.ms("2020-01-15")
+    d2_ms = ths.ms("2026-12-16")
+
+    with db.market() as m:
+        m.execute("delete from daily_bars")
+        m.execute("delete from adjustment_factors")
+        m.execute("delete from trading_calendar")
+        m.execute(
+            f"""copy (
+                select * from (values
+                    ('600519.SH', 'none', {d1_ms}::bigint, 100.0::double, 102.0::double, 99.0::double, 101.0::double, 1000.0::double, 1000000.0::double),
+                    ('600519.SH', 'none', {d2_ms}::bigint, 200.0::double, 205.0::double, 198.0::double, 203.0::double, 2000.0::double, 2000000.0::double),
+                    ('000001.SZ', 'none', {d2_ms}::bigint, 0.0::double,   10.0::double,  9.0::double,  10.0::double,  100.0::double,  1000.0::double)
+                ) as t(thscode, adjusted, date_ms, open_price, high_price, low_price, close_price, volume, turnover)
+            ) to '{daily_path}' (format parquet)"""
+        )
+        m.execute(
+            f"""copy (
+                select * from (values
+                    ('600519.SH', {d2_ms}::bigint, 25.0::double, 0.0::double, 0.0::double, 0.0::double),
+                    ('000858.SZ', {d1_ms}::bigint, 2.5::double,  0.1::double, NULL::double, NULL::double)
+                ) as t(thscode, ex_date_ms, dividend_per_share, per_share_bonus, allotment_ratio, allotment_price)
+            ) to '{adj_path}' (format parquet)"""
+        )
+
+    # 1. Direct subprocess call against a brand-new empty DB path (tests idempotent DDL init).
+    fresh_db = storage / "fresh_isolated" / "market.duckdb"
+    fresh_tmp = storage / "fresh_isolated" / ".duckdb_tmp"
+    backend_dir = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "app.workers.parquet_ingest_runner"],
+        cwd=str(backend_dir),
+        input=json.dumps(
+            {
+                "db_path": str(fresh_db),
+                "parquet_path": str(daily_path),
+                "action": False,
+                "temp_dir": str(fresh_tmp),
+            }
+        ),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    stats = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert stats["ok"] is True
+    assert stats["rows_ingested"] == 2
+    assert stats["peak_bytes"] > 0
+
+    # 2. End-to-end ths.download() with default db.market (unpatched) -> uses isolated subprocess.
+    assert db.market is db._DEFAULT_MARKET
+    assert ths.market is db._DEFAULT_MARKET
+    monkeypatch.setenv("MY_STOCK_DUCKDB_MEMORY_LIMIT", "180MB")
+
+    # Plant a stale spill fragment inside .duckdb_tmp to confirm post-subprocess cleanup.
+    tmp_spill_dir = storage / ".duckdb_tmp"
+    tmp_spill_dir.mkdir(parents=True, exist_ok=True)
+    stale_spill = tmp_spill_dir / "duckdb_temp_storage-0.tmp"
+    stale_spill.write_bytes(b"spill-fragment")
+
+    created_tmp = []
+    real_ntf = tempfile.NamedTemporaryFile
+
+    def track_ntf(*args, **kwargs):
+        f = real_ntf(*args, **kwargs)
+        created_tmp.append(Path(f.name))
+        return f
+
+    monkeypatch.setattr(ths.tempfile, "NamedTemporaryFile", track_ntf)
+    seen_chunk_sizes = []
+    payload_map = {
+        "daily-k": daily_path.read_bytes(),
+        "adjustment-factors": adj_path.read_bytes(),
+    }
+
+    monkeypatch.setattr(
+        ths,
+        "get",
+        lambda path, **kw: {
+            "presigned_url": f"https://oss.example.invalid/{path.split('/')[-2]}.parquet?X-Amz-Signature=oksig999"
+        },
+    )
+
+    @contextmanager
+    def stream_payload(method, url, timeout=None):
+        kind_key = "adjustment-factors" if "adjustment-factors" in url else "daily-k"
+        data_bytes = payload_map[kind_key]
+
+        class Resp:
+            def raise_for_status(self):
+                return self
+
+            def iter_bytes(self, chunk_size=None):
+                seen_chunk_sizes.append(chunk_size)
+                yield data_bytes
+
+        yield Resp()
+
+    monkeypatch.setattr(ths.httpx, "stream", stream_payload)
+
+    ths.download("daily-k")
+    ths.download("adjustment-factors")
+
+    assert seen_chunk_sizes == [1024 * 1024, 1024 * 1024]
+    assert len(created_tmp) == 2
+    assert all(not p.exists() for p in created_tmp)
+    assert tmp_spill_dir.is_dir()
+    assert list(tmp_spill_dir.iterdir()) == []
+    assert db.is_market_ingesting() is False
+
+    # Parent must immediately be able to read and write DuckDB with no residual file lock.
+    with db.market() as m:
+        assert m.execute(
+            "select count(*), min(trade_date), max(trade_date) from daily_bars"
+        ).fetchone() == (2, date(2020, 1, 15), date(2026, 12, 16))
+        assert m.execute(
+            "select thscode, ex_date, dividend_per_share, per_share_bonus "
+            "from adjustment_factors order by thscode"
+        ).fetchall() == [
+            ("000858.SZ", date(2020, 1, 15), 2.5, 0.1),
+            ("600519.SH", date(2026, 12, 16), 25.0, 0.0),
+        ]
+        assert m.execute(
+            "select is_open from trading_calendar where trade_date='2020-01-15'"
+        ).fetchone() == (True,)
+        m.execute(
+            "insert or replace into trading_calendar values ('2027-01-01', false)"
+        )
+
+    assert "torch" not in sys.modules
+    rss_mb = psutil.Process().memory_info().rss / 1048576
+    assert rss_mb < 300
+
+
+def test_r2_health_reports_up_during_market_ingest_without_locking(
+    client, storage, monkeypatch
+):
+    assert (storage / "market.duckdb").exists()
+
+    def forbid_market_open():
+        raise AssertionError("health() must not open market() while ingesting")
+
+    monkeypatch.setattr(main, "market", forbid_market_open)
+    with db.market_ingest_guard():
+        assert db.is_market_ingesting() is True
+        res = client.get(API + "/health")
+        assert res.status_code == 200
+        body = res.json()["data"]
+        assert body["duckdbStatus"] == "UP"
+        assert body["sqliteStatus"] == "UP"
+        assert body["status"] == "UP"
+    assert db.is_market_ingesting() is False
+
+    # Guard resets cleanly even if an exception occurs inside.
+    with pytest.raises(RuntimeError, match="boom"), db.market_ingest_guard():
+        assert db.is_market_ingesting() is True
+        raise RuntimeError("boom")
+    assert db.is_market_ingesting() is False
+
+    # Verify connect_duckdb retries transient lock IOException and re-raises non-lock IOException.
+    attempts = {"count": 0}
+    real_connect = db.duckdb.connect
+
+    def flaky_connect(path, config=None):
+        attempts["count"] += 1
+        if attempts["count"] <= 2:
+            raise db.duckdb.IOException(
+                "IO Error: Could not set lock on file: Conflicting lock is held"
+            )
+        return real_connect(path, config=config)
+
+    monkeypatch.setattr(db.duckdb, "connect", flaky_connect)
+    con = db.connect_duckdb(storage / "market.duckdb", config={}, retries=5, delay=0.01)
+    con.close()
+    assert attempts["count"] == 3
+
+    non_lock_attempts = {"count": 0}
+
+    def non_lock_error(path, config=None):
+        non_lock_attempts["count"] += 1
+        raise db.duckdb.IOException("IO Error: Permission denied")
+
+    monkeypatch.setattr(db.duckdb, "connect", non_lock_error)
+    with pytest.raises(db.duckdb.IOException, match="Permission denied"):
+        db.connect_duckdb(storage / "market.duckdb", config={}, retries=5, delay=0.01)
+    assert non_lock_attempts["count"] == 1
+
+
+def test_r2_subprocess_failure_sanitizes_secrets_and_cleans_temp(
+    storage, monkeypatch, caplog
+):
+    caplog.set_level(logging.ERROR)
+    sig_val = "r2_secret_sig_" + "987654321"
+    cred_val = "AKIA" + "R2TESTCRED998877"
+    secret_url = (
+        "https://oss.example.invalid/dump/daily-k.parquet"
+        f"?X-Amz-Signature={sig_val}&X-Amz-Credential={cred_val}"
+    )
+
+    created_tmp = []
+    real_ntf = tempfile.NamedTemporaryFile
+
+    def track_ntf(*args, **kwargs):
+        f = real_ntf(*args, **kwargs)
+        created_tmp.append(Path(f.name))
+        return f
+
+    monkeypatch.setattr(ths.tempfile, "NamedTemporaryFile", track_ntf)
+    monkeypatch.setattr(ths, "get", lambda path, **kw: {"presigned_url": secret_url})
+
+    @contextmanager
+    def corrupt_stream(method, url, timeout=None):
+        class Resp:
+            def raise_for_status(self):
+                return self
+
+            def iter_bytes(self, chunk_size=None):
+                yield b"corrupted-not-a-valid-parquet-file"
+
+        yield Resp()
+
+    monkeypatch.setattr(ths.httpx, "stream", corrupt_stream)
+
+    with pytest.raises(db.StageError) as exc_daily:
+        ths.download("daily-k")
+    assert exc_daily.value.stage == "eod_sync:daily_bars"
+
+    with pytest.raises(db.StageError) as exc_adj:
+        ths.download("adjustment-factors")
+    assert exc_adj.value.stage == "eod_sync:adjustment_factors"
+
+    assert len(created_tmp) == 2
+    assert all(not p.exists() for p in created_tmp)
+    assert db.is_market_ingesting() is False
+
+    combined = (
+        str(exc_daily.value)
+        + "\n"
+        + exc_daily.value.detail
+        + "\n"
+        + str(exc_adj.value)
+        + "\n"
+        + caplog.text
+    )
+    for secret_val in (
+        secret_url,
+        sig_val,
+        cred_val,
+        "X-Amz-Signature",
+        "X-Amz-Credential",
+    ):
+        assert secret_val not in combined
+
+
+def test_r2_closing_bounded_30d_window_and_sparse_fallback(storage):
+    with db.market() as m, db.db() as c:
+        s = db.settings(c)
+        m.execute("delete from daily_bars")
+        m.execute("delete from index_daily_bars")
+
+        # Seed broad index bars (20+ trading days ending at DAY).
+        for idx_code, idx_name in [("000001.SH", "上证指数"), ("000300.SH", "沪深300")]:
+            m.execute(
+                """insert into index_daily_bars(index_code,index_name,index_type,trade_date,close,turnover)
+                select ?,?,'BROAD',trade_date,3000.0 + row_number() over(order by trade_date),500000000
+                from trading_calendar where is_open and trade_date<=?""",
+                [idx_code, idx_name, DAY],
+            )
+
+        # Case A: 10-year history + >= 6 recent trading days within 30 calendar days -> hits bounded query only.
+        m.execute(
+            """insert into daily_bars
+            select '600519.SH', make_date(yr, 6, 15), 10, 11, 9, 10, 1000, 1000000
+            from (select unnest(range(2017, 2026)) as yr)"""
+        )
+        m.execute(
+            """insert into daily_bars
+            select '600519.SH', trade_date, 10, 11, 9, 10.5, 1000, 200000000
+            from trading_calendar
+            where is_open and trade_date between ?::date - 25 and ?""",
+            [DAY, DAY],
+        )
+
+        queries = []
+
+        class SpyConn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, sql, params=None):
+                queries.append(sql)
+                return self._inner.execute(sql, params)
+
+        res_bounded = funnel.closing(SpyConn(m), s, DAY, (20, 2))
+        assert res_bounded is not None
+        assert res_bounded["total_turnover"] == "200000000.00"
+        assert res_bounded["turnover_vs_5d_pct"] == "100.00"
+        turnover_queries = [
+            q for q in queries if "sum(turnover::decimal(23,2))" in q.lower()
+        ]
+        assert len(turnover_queries) == 1
+        assert "between ?::date - 30 and ?" in turnover_queries[0].lower()
+
+        # Case B: Sparse fixture (< 6 trading days in last 30 days, older bars > 30 days ago) -> falls back seamlessly.
+        m.execute("delete from daily_bars")
+        sparse_dates = [
+            "2026-10-12",
+            "2026-10-13",
+            "2026-10-14",
+            "2026-10-15",
+            "2026-12-15",
+            "2026-12-16",
+        ]
+        m.executemany(
+            "insert into daily_bars values ('600519.SH', ?, 10.0, 11.0, 9.5, 10.5, 1000.0, ?)",
+            [(d, 200000000.0 if d == DAY else 100000000.0) for d in sparse_dates],
+        )
+        queries.clear()
+        res_sparse = funnel.closing(SpyConn(m), s, DAY, (15, 1))
+        assert res_sparse is not None
+        assert res_sparse["total_turnover"] == "200000000.00"
+        assert res_sparse["turnover_vs_5d_pct"] == "200.00"
+        turnover_queries = [
+            q for q in queries if "sum(turnover::decimal(23,2))" in q.lower()
+        ]
+        assert len(turnover_queries) == 2
+        assert "between ?::date - 30 and ?" in turnover_queries[0].lower()
+        assert "where trade_date<=?" in turnover_queries[1].lower()

@@ -218,9 +218,11 @@ def candidates(m, day, s, sectors, held, ai):
         for b in rows(
             m,
             """select thscode,trade_date as date,open,high,low,close,volume,turnover
-            from daily_bars where trade_date<=? and thscode in (select unnest(?::varchar[]))
+            from daily_bars where trade_date between ?::date - 540 and ?
+              and thscode in (select unnest(?::varchar[]))
             qualify row_number() over(partition by thscode order by trade_date desc)<=?
             order by thscode,trade_date""",
+            day,
             day,
             codes,
             120 if ai else 60,

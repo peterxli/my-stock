@@ -19,6 +19,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 from starlette.concurrency import run_in_threadpool
 
 from . import backtest, backup_service, config, funnel, ledger, paper, sentinel, views
+from . import db as db_mod
 from .adapters import ths
 from .db import (
     DOC,
@@ -118,12 +119,15 @@ def health():
             sql = "UP"
     except Exception:
         pass
-    try:
-        with market() as m:
-            m.execute("select 1 from dim_stocks limit 1")
-            duck = "UP"
-    except Exception:
-        pass
+    if db_mod.is_market_ingesting() and (db_mod.data() / "market.duckdb").exists():
+        duck = "UP"
+    else:
+        try:
+            with market() as m:
+                m.execute("select 1 from dim_stocks limit 1")
+                duck = "UP"
+        except Exception:
+            pass
     return dict(
         status="UP"
         if sql == duck == "UP" and sentinel.router.state == "PRIMARY_THS"
