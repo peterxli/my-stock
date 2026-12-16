@@ -317,7 +317,7 @@ def create(c, r):
     t = one(c, "select * from portfolio_trades where id=?", i)
     if one(
         c,
-        "select id from portfolio_trades where code=? and trade_date>? and not is_deleted union all select id from corporate_action_adjustments where code=? and ex_date>?",
+        "select id from portfolio_trades where code=? and trade_date>? and not is_deleted union all select id from corporate_action_adjustments where account_type='REAL' and code=? and ex_date>?",
         code,
         day,
         code,

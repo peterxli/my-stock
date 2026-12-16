@@ -3,7 +3,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
-from . import config, funnel, ledger
+from . import backup_service, config, funnel, ledger, news, paper
 from .adapters import ths
 from .adapters.quote_router import Router
 from .db import (
@@ -53,7 +53,7 @@ def llm_status(s):
     return "OK" if config.llm_ok else "DEGRADED_TEMPLATE"
 
 
-def watch(c):
+def watch(c, paper=False):
     with market() as m:
         previous = m.execute(
             "select max(trade_date) from trading_calendar where trade_date<? and is_open",
@@ -64,8 +64,9 @@ def watch(c):
         c,
         """select f.* from funnel_candidates f left join watchlist_items w on w.code=f.code
  where run_id=(select max(id) from funnel_runs where status in ('SUCCESS','PARTIAL'))
- and tier='TOP_PICK' and f.intraday_watch_enabled and not removed_from_today and board_allowed and not capital_insufficient
+ and tier='TOP_PICK' and f.intraday_watch_enabled and not removed_from_today and board_allowed and (? or not capital_insufficient)
  and (source='SYSTEM' or w.intraday_watch_enabled)""",
+        paper,
     )
 
     return [
@@ -148,14 +149,19 @@ def emit(
     name=None,
     *,
     job_name=None,
+    news_id=None,
     **extra,
 ):
     day = today()
     key = f"{day}:{code or 'SYS'}:{signal}"
+    if news_id:
+        key = f"{day}:{code}:NEWS:{news_id}"
     if job_name:
         key += f":{job_name}"
     with db(True) as c:
-        if job_name and one(c, "select id from alert_logs where dedup_key=?", key):
+        if (job_name or news_id) and one(
+            c, "select id from alert_logs where dedup_key=?", key
+        ):
             return
         base = settings(c)["intranet_base_url"].rstrip("/")
         path = (
@@ -226,7 +232,7 @@ def deliver(i, retry=0):
             )
             if ok and a["signal_type"] == "EX_DIVIDEND":
                 c.execute(
-                    "update corporate_action_adjustments set dingtalk_notified=1 where code=? and ex_date=? and account_type='REAL'",
+                    "update corporate_action_adjustments set dingtalk_notified=1 where code=? and ex_date=?",
                     (a["code"], a["trade_date"]),
                 )
             result = dto(one(c, "select * from alert_logs where id=?", i))
@@ -305,7 +311,7 @@ def intraday(s):
     with db() as c:
         r = funnel.snapshot(c)
     if not r:
-        return False
+        return None
     try:
         indexes = {
             i["thscode"]: i
@@ -318,7 +324,7 @@ def intraday(s):
             r[key + "_close"] = money(indexes[index]["last_price"])
             r[key + "_change_pct"] = money(indexes[index]["price_change_ratio_pct"])
     except Exception:
-        return False
+        return None
     previous = r["level"]
     for k in ("id", "created_at", "level_label"):
         r.pop(k)
@@ -361,6 +367,12 @@ def poll(force=False):
                 rows(c, "select * from portfolio_positions") if due["portfolio"] else []
             )
             watches = watch(c) if due["watchlist"] else []
+            picks = watch(c, paper=True) if live and due["watchlist"] else []
+            held = (
+                rows(c, "select thscode from paper_positions")
+                if live and due["portfolio"]
+                else []
+            )
             observing = (
                 rows(
                     c,
@@ -369,10 +381,14 @@ def poll(force=False):
                 if due["watchlist"]
                 else []
             )
+        if live:
+            news.enqueue(positions)
         for k in due:
             if due[k]:
                 last[k] = time.time()
-        codes = sorted({p["thscode"] for p in positions + watches + observing})
+        codes = sorted(
+            {p["thscode"] for p in positions + watches + observing + picks + held}
+        )
         last_poll = stamp()
         if not codes:
             if live and due["portfolio"] and router.state != "BOTH_DOWN":
@@ -412,7 +428,10 @@ def poll(force=False):
                     )
         for a in notifications:
             pool.submit(emit, **a)
-        if live and intraday(s):
+        allowed = live and intraday(s)
+        if live and (held or picks):
+            paper.live(s, picks, quotes, allowed is not None)
+        if allowed:
             for w in watches:
                 q = quotes.get(w["thscode"])
                 if (
@@ -450,18 +469,26 @@ def actions():
     for e in events:
         code = e["thscode"][:6]
         with db(True) as c:
-            if not ledger.adjust(
+            adjusted = []
+            if simulated := paper.adjust(c, e):
+                adjusted.append(("模拟仓", simulated))
+            if ledger.adjust(
                 c, code, today(), e["dividend_per_share"], e["per_share_bonus"]
             ):
-                continue
-            p = ledger.position(c, code)
+                adjusted.append(("实盘", ledger.position(c, code)))
+        if not adjusted:
+            continue
+        message = "\n".join(
+            f"{label}已折算为 {p['total_shares']} 股，成本 {p['avg_cost_incl_fee']}，止损 {p['stop_loss_price']}，目标 {p['target_profit_price']}。"
+            for label, p in adjusted
+        )
         pool.submit(
             emit,
             "EX_DIVIDEND",
             "除权折算告知",
-            f"已折算为 {p['total_shares']} 股，成本 {p['avg_cost_incl_fee']}，止损 {p['stop_loss_price']}，目标 {p['target_profit_price']}。",
+            message,
             code=code,
-            name=p["name"],
+            name=adjusted[0][1]["name"],
         )
 
     if failed:
@@ -588,10 +615,14 @@ def schedule():
         and config.secret("ths_api_key")
     ):
         job("job_calendar_sync", ths.calendar, day, attempt)
+    if t >= "17:00" and "job_daily_backup" not in jobs:
+        backup_service.run(True, clock)
     if not trading(day):
         return
     if t >= "08:50" and (attempt := due("job_ex_dividend_adjust")):
         job("job_ex_dividend_adjust", actions, day, attempt)
+    if t >= "15:15" and "job_paper_close" not in jobs:
+        job("job_paper_close", paper.close, day, 1)
     for k, label in [
         ("premarket", "今日盘前作战速览"),
         ("close", "今日收盘持仓小结"),

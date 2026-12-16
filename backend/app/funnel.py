@@ -107,7 +107,7 @@ def closing(m, s, day, limits):
         """select countif(close>prev),countif(close<prev),count(prev) from (select *,lag(close) over(partition by thscode order by trade_date) prev from daily_bars where trade_date between ? and ?) where trade_date=?""",
         [totals[1][0], day, day],
     ).fetchone()
-    if not count or not limits:
+    if not count or not limits or not sum(i[1] for i in totals[1:]):
         return None
     return r | dict(
         up_count=up,
@@ -229,6 +229,10 @@ def bars(m, code, day, n=120, adjust=False):
         if adjust
         else []
     )
+    return indicators(data, actions)[-n:]
+
+
+def indicators(data, actions, latest_only=False):
     for j, b in enumerate(data):
         for a in actions:
             if b["date"] >= a["ex_date"]:
@@ -243,16 +247,18 @@ def bars(m, code, day, n=120, adjust=False):
                 )
             ]
             for k in ("open", "high", "low", "close"):
-                b[k] = float(
+                b[k] = (D if latest_only else float)(
                     money((D(str(b[k])) - d + ratio * price) / (1 + bonus + ratio))
                 )
         b["date"] = str(b["date"])
+        if latest_only and j != len(data) - 1:
+            continue
         for w in (5, 10, 20, 60):
             if j >= w - 1:
-                b["ma" + str(w)] = float(
+                b["ma" + str(w)] = (D if latest_only else float)(
                     money(sum(D(str(v["close"])) for v in data[j + 1 - w : j + 1]) / w)
                 )
-    return data[-n:]
+    return data
 
 
 def pattern(b, board):
@@ -393,6 +399,12 @@ def screen(i, day, sync):
         ).get("level")
     if sync:
         main, streak, limits = ths.sync(day)
+        if day == today():
+            from . import paper
+            from .db import now
+
+            if now().strftime("%H:%M") >= "15:15":
+                paper.close()
         with db(True) as c:
             insert(
                 c,
@@ -513,31 +525,7 @@ def screen(i, day, sync):
             continue
         device = pred["device"]
         target = D(str(pred["target"]))
-        with db(True) as c:
-            args = (e["code"], day, s["kronos_model_tier"], len(dates))
-            old = one(
-                c,
-                "select id from kronos_predictions where code=? and as_of_date=? and model_tier=? and pred_days=?",
-                *args,
-            )
-            fields = dict(
-                code=e["code"],
-                thscode=e["thscode"],
-                as_of_date=day,
-                model_tier=args[2],
-                pred_days=args[3],
-                sample_paths=pred["paths"],
-                device_used=device,
-                points_json=dumps(pred["points"]),
-                median_target_price=money(target),
-                risk_floor_price=money(min(p["lowerBand"] for p in pred["points"])),
-                inference_ms=pred["ms"],
-            )
-            if old:
-                update(c, "kronos_predictions", fields, "id=?", old["id"])
-            e["kronos_prediction_id"] = old.get("id") or insert(
-                c, "kronos_predictions", fields
-            )
+        cache_prediction(e, day, s, pred)
         ratio = raw_rr(mid, stop, target)
         e.update(
             target_price=money(target),
@@ -599,3 +587,33 @@ def screen(i, day, sync):
         llm_degraded=any(a["summary_source"] == "RULE_TEMPLATE" for a in summaries),
         error_message="缺少" + "、".join(gaps) if partial else None,
     )
+
+
+def cache_prediction(e, day, s, pred):
+    device = pred["device"]
+    target = D(str(pred["target"]))
+    with db(True) as c:
+        args = (e["code"], day, s["kronos_model_tier"], s["kronos_pred_days"])
+        old = one(
+            c,
+            "select id from kronos_predictions where code=? and as_of_date=? and model_tier=? and pred_days=?",
+            *args,
+        )
+        fields = dict(
+            code=e["code"],
+            thscode=e["thscode"],
+            as_of_date=day,
+            model_tier=args[2],
+            pred_days=args[3],
+            sample_paths=pred["paths"],
+            device_used=device,
+            points_json=dumps(pred["points"]),
+            median_target_price=str(target),
+            risk_floor_price=money(min(p["lowerBand"] for p in pred["points"])),
+            inference_ms=pred["ms"],
+        )
+        if old:
+            update(c, "kronos_predictions", fields, "id=?", old["id"])
+        e["kronos_prediction_id"] = old.get("id") or insert(
+            c, "kronos_predictions", fields
+        )

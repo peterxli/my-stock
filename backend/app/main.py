@@ -7,7 +7,6 @@ import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
-from datetime import date
 from pathlib import Path
 
 import psutil
@@ -19,7 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from jsonschema import Draft202012Validator, FormatChecker
 from starlette.concurrency import run_in_threadpool
 
-from . import config, funnel, ledger, sentinel, views
+from . import backtest, backup_service, config, funnel, ledger, paper, sentinel, views
 from .adapters import ths
 from .db import (
     DOC,
@@ -28,9 +27,7 @@ from .db import (
     Error,
     db,
     dto,
-    dumps,
     init,
-    insert,
     market,
     one,
     require,
@@ -73,6 +70,10 @@ async def lifespan(app):
     with db(True) as c:
         c.execute(
             "update funnel_runs set status='FAILED',error_message='服务重启' where status='RUNNING'"
+        )
+        c.execute(
+            "update backtest_runs set status='FAILED',error_message='服务重启',finished_at=? where status in ('RUNNING','PENDING')",
+            (stamp(),),
         )
     scheduler = AsyncIOScheduler(timezone=TZ)
     if os.getenv("MY_STOCK_SCHEDULER", "1") != "0":
@@ -127,7 +128,7 @@ def health():
         status="UP"
         if sql == duck == "UP" and sentinel.router.state == "PRIMARY_THS"
         else "DEGRADED",
-        version="1.0.1",
+        version=contract["info"]["version"],
         sqliteStatus=sql,
         duckdbStatus=duck,
         residentMemoryMb=round(psutil.Process().memory_info().rss / 1048576, 2),
@@ -182,6 +183,10 @@ def connectivity(c, op, r):
 
 
 def dispatch(op, q, r, method):
+    if op == "triggerBackupNow":
+        return backup_service.run()
+    if op == "createBacktest":
+        return backtest.start(r)
     if op == "getHealth":
         return health()
     if op == "triggerFunnelRun":
@@ -278,56 +283,10 @@ def dispatch(op, q, r, method):
         if op.startswith("export"):
             return views.page(c, op[6:], q, True)
         if op in ("getPaperOverview", "resetPaperAccount"):
-            if op == "resetPaperAccount":
-                c.execute("delete from paper_positions")
-                c.execute("delete from paper_trades")
-                c.execute(
-                    "update paper_account set cash_balance=initial_capital,reset_count=reset_count+1,started_at=?",
-                    (stamp(),),
-                )
-            p = one(c, "select * from paper_account")
-            return dict(
-                initialCapital=p["initial_capital"],
-                cashBalance=p["cash_balance"],
-                totalAssets=p["cash_balance"],
-                totalReturnPct="0.00",
-                totalClosedTrades=0,
-                positions=[],
-                navCurve=[],
-            )
-        if op in ("createBacktest", "getBacktestDetail"):
-            if op == "createBacktest":
-                days = (
-                    date.fromisoformat(r["end_date"])
-                    - date.fromisoformat(r["start_date"])
-                ).days + 1
-                if days < 1 or r["mode"] == "FULL_KRONOS_AI" and days > 95:
-                    raise Error("endDate", "日期范围无效，AI 模式最多 95 天")
-                q["runId"] = insert(
-                    c,
-                    "backtest_runs",
-                    dict(
-                        mode=r["mode"],
-                        start_date=r["start_date"],
-                        end_date=r["end_date"],
-                        started_at=stamp(),
-                        status="FAILED",
-                        params_json=dumps(r),
-                        error_message="第二阶段开放回测引擎",
-                    ),
-                )
-            return dto(
+            return paper.overview(c, op == "resetPaperAccount")
+        if op == "getBacktestDetail":
+            return backtest.view(
                 require(one(c, "select * from backtest_runs where id=?", q["runId"]))
-            ) | dict(equityCurve=[])
-        if op == "triggerBackupNow":
-            return dict(
-                localOk=False,
-                localPath="",
-                nasStatus="UNCONFIGURED"
-                if not settings(c)["nas_backup_dir"]
-                else "FAILED",
-                nasMessage="第二阶段开放备份",
-                executedAt=stamp(),
             )
         raise RuntimeError
 
@@ -379,6 +338,9 @@ def route(method, definition):
                     value = value == "true"
                 validate(spec, value, key)
                 q[key] = value
+            if op == "exportScreenerCandidates" and "tier" in raw:
+                validate(schemas["CandidateTier"], raw["tier"], "tier")
+                q["tier"] = raw["tier"]
             body = {}
             if b := definition.get("requestBody"):
                 try:

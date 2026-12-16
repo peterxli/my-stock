@@ -175,24 +175,28 @@ def news(thscode):
     ]:
         try:
             for i in get(path, thscode=thscode, **params)["items"]:
-                title = i["title"]
-                published = (
-                    i.get("date")
-                    or datetime.fromtimestamp(
+                published = i.get("date")
+                if not published and i.get("publish_time_ms"):
+                    published = datetime.fromtimestamp(
                         i["publish_time_ms"] / 1000, TZ
                     ).isoformat()
-                )
-                bad = re.search("预亏|立案|违规减持|处罚", title)
+                if not published or not i.get("title"):
+                    continue
+                title = re.sub(r"https?://\S+", "", i["title"])
+                summary = i.get("summary")
                 output.append(
                     dict(
-                        id=str(i.get("seq") or i.get("id")),
+                        id=str(
+                            i.get("seq")
+                            or i.get("id")
+                            or i.get("notice_id")
+                            or published + title
+                        ),
                         publishedAt=published,
                         title=title,
-                        sentiment="NEGATIVE" if bad else "NEUTRAL",
-                        plainInterpretation=i.get("summary")
-                        or (
-                            "存在风险，请核对公告。" if bad else "请结合原文判断影响。"
-                        ),
+                        plainInterpretation=re.sub(r"https?://\S+", "", summary)
+                        if isinstance(summary, str)
+                        else "",
                     )
                 )
         except Exception:
@@ -303,11 +307,20 @@ def leaders(m, day, hot, refresh=False):
     ranks = rows(
         m,
         """with b as (select *,row_number() over(partition by index_code order by trade_date desc) n from index_daily_bars where trade_date<=? and index_type!='BROAD')
- select index_code,index_name,100*(max(close) filter(n=1)/nullif(max(close) filter(n=6),0)+max(close) filter(n=1)/nullif(max(close) filter(n=11),0)-2)+avg(turnover) filter(n<=5)/nullif(avg(turnover),0) score
- from b where n<=20 group by 1,2 having count(*)=20 and max(trade_date)=? order by score desc limit 20""",
+ select index_code,index_name,max(close) filter(n=1) latest,max(close) filter(n=6) p5,
+ max(close) filter(n=11) p10,sum(turnover::decimal(24,2)) filter(n<=5) t5,sum(turnover::decimal(24,2)) t20
+ from b where n<=20 group by 1,2 having count(*)=20 and max(trade_date)=?""",
         day,
         day,
     )
+    for row in ranks:
+        p, p5, p10, t5, t20 = (
+            D(str(row[k] or 0)) for k in ("latest", "p5", "p10", "t5", "t20")
+        )
+        row["score"] = (
+            100 * (p / p5 + p / p10 - 2) + 4 * t5 / t20 if p5 and p10 and t20 else D(0)
+        )
+    ranks = sorted(ranks, key=lambda row: (-row["score"], row["index_code"]))[:20]
     weighted = []
     for sector in ranks:
         code, name = sector["index_code"], sector["index_name"]
@@ -331,7 +344,7 @@ def leaders(m, day, hot, refresh=False):
         if members:
             weighted.append(
                 (
-                    (sector["score"] or 0) + 100 * len(hot & members) / len(members),
+                    sector["score"] + D(100) * len(hot & members) / len(members),
                     name,
                     members,
                 )

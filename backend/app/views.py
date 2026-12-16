@@ -1,8 +1,7 @@
 import json
 from datetime import timedelta
 
-from . import funnel, ledger, sentinel
-from .adapters import ths
+from . import backtest, funnel, ledger, news, sentinel
 from .db import (
     D,
     Error,
@@ -124,7 +123,7 @@ def detail(c, code, n):
             plainWhyFocus=e.get("plain_why_focus", "暂未评估该标的。"),
             plainRiskTips=e.get("plain_risk_tips", "请核对财报和公告。"),
             plainTomorrowPlan=e.get("plain_tomorrow_plan", "等待盘后评估。"),
-            newsList=ths.news(info["thscode"]),
+            newsList=list(news.items(info["thscode"])),
         )
         | {
             k: dto(e).get(k)
@@ -197,10 +196,32 @@ def page(c, kind, q, export=False):
                 "select * from portfolio_trades where not is_deleted order by trade_date desc,id desc",
             )
         ]
-    elif kind == "Backtests":
+    elif kind in ("Backtests", "PaperTrades"):
+        p, n = q["page"], q["pageSize"]
+        table, ordering, convert = (
+            ("backtest_runs", "id desc", backtest.view)
+            if kind == "Backtests"
+            else ("paper_trades", "trade_date desc,id desc", dto)
+        )
+        total = c.execute("select count(*) from " + table).fetchone()[0]
+        page = rows(
+            c,
+            f"select * from {table} order by {ordering} limit ? offset ?",
+            n,
+            min(total, (p - 1) * n),
+        )
+        return dict(
+            items=[convert(row) for row in page], page=p, pageSize=n, total=total
+        )
+    elif kind == "BacktestTrades":
+        require(one(c, "select id from backtest_runs where id=?", q["runId"]))
         data = [
-            dto(b) | dict(equityCurve=[])
-            for b in rows(c, "select * from backtest_runs order by id desc")
+            dto(r)
+            for r in rows(
+                c,
+                "select * from backtest_trades where run_id=? order by id",
+                q["runId"],
+            )
         ]
     else:
         data = []
@@ -210,7 +231,8 @@ def page(c, kind, q, export=False):
         if (
             q.get("keyword", "").lower()
             not in " ".join(
-                x.get(k) or "" for k in ("code", "name", "sectorName", "plainAdvice")
+                x.get(k) or ""
+                for k in ("code", "name", "sectorName", "plainAdvice", "title")
             ).lower()
         ):
             return False
@@ -228,7 +250,7 @@ def page(c, kind, q, export=False):
                 return False
         if q.get("minRrOnly") and D(x.get("rrRatio") or "0") < threshold:
             return False
-        pnl = D(x.get("realizedNetPnl") or 0)
+        pnl = D(x.get("realizedNetPnl") or x.get("netPnl") or 0)
         if (
             q.get("pnlFilter") == "PROFIT"
             and pnl <= 0
@@ -242,7 +264,7 @@ def page(c, kind, q, export=False):
 
     result = list(filter(match, data))
     if export:
-        return workbook(result)
+        return workbook(kind, result)
     p, n = q.get("page", 1), q.get("pageSize", 50)
     out = dict(items=result[(p - 1) * n : p * n], page=p, pageSize=n, total=len(result))
     if kind == "ScreenerCandidates":
@@ -250,29 +272,136 @@ def page(c, kind, q, export=False):
     return out
 
 
-def workbook(records):
-    import io
+SHEETS = {
+    "ScreenerCandidates": (
+        "选股候选池",
+        "tradeDate code name board sectorName source patternType tier boardAllowed latestClose buyLow buyHigh buyMid stopLossPrice stopLossPct targetPrice targetGainPct rrRatio suggestedShares suggestedAmount capitalInsufficient kronosStatus summarySource plainWhyFocus plainRiskTips plainTomorrowPlan intradayWatchEnabled removedFromToday",
+        "交易日 代码 名称 板块 所属行业 来源 形态 层级 板块允许 收盘价 低吸下限 低吸上限 低吸均价 止损价 止损比例 目标价 预期涨幅 盈亏比 建议股数 建议金额 资金不足 预测状态 点评来源 关注原因 风险提示 次日计划 盘中盯盘 今日移除",
+    ),
+    "Alerts": (
+        "盯盘警报流水",
+        "triggeredAt code name level queueType signalType triggerPrice referencePrice t1SellableShares t1FrozenShares title plainAdvice pushStatus retryCount errorDetail",
+        "触发时间 代码 名称 级别 队列 信号 触发价 参考价 可卖股数 冻结股数 标题 建议 推送状态 重试次数 错误详情",
+    ),
+    "PortfolioTrades": (
+        "实盘交割单",
+        "tradeDate code name board side price shares grossAmount commission transferFee stampDuty totalFee realizedNetPnl stopLossPrice targetProfitPrice note",
+        "交易日 代码 名称 板块 方向 成交价 股数 成交额 佣金 过户费 印花税 总税费 已实现净盈亏 止损价 目标价 备注",
+    ),
+    "BacktestTrades": (
+        "历史回测明细",
+        "code name buyDate buyPrice sellDate sellPrice shares sellReason totalFee netPnl returnPct",
+        "代码 名称 买入日期 买入价 卖出日期 卖出价 股数 卖出原因 双边税费 净盈亏 收益率（%）",
+    ),
+}
+LABELS = dict(
+    MAIN="主板",
+    CHINEXT="创业板",
+    STAR="科创板",
+    BSE="北交所",
+    SYSTEM="系统",
+    WATCHLIST="自选",
+    BOTH="系统及自选",
+    PULLBACK="缩量回踩",
+    BREAKOUT="放量突破",
+    WATCHING="观察中",
+    TOP_PICK="精选",
+    NEAR_MISS="接近达标",
+    WATCHLIST_ONLY="仅自选",
+    FILTERED_L3="第三层筛除",
+    OK="正常",
+    UNAVAILABLE="不可用",
+    SKIPPED="跳过",
+    LLM="大模型",
+    RULE_TEMPLATE="规则模板",
+    RED="红色",
+    GREEN="绿色",
+    BLUE="蓝色",
+    ORANGE="橙色",
+    PORTFOLIO="实盘",
+    MARKET="大盘",
+    BRIEF="简报",
+    DELIVERED="已送达",
+    SUPPRESSED="重复抑制",
+    MUTED="已静默",
+    FAILED="失败",
+    SKIPPED_NO_WEBHOOK="未配置机器人",
+    BUY="买入",
+    SELL="卖出",
+    STOP_LOSS="铁律止损",
+    TARGET_PROFIT="目标止盈",
+    TIME_STOP="时间止损",
+    TRAILING_STOP="移动止盈",
+    LIMIT_DOWN_NEXT_OPEN="跌停后开板",
+    MARKET_RED="大盘红灯",
+    NEGATIVE_NEWS="利空消息",
+    POSITIVE_NEWS="利好消息",
+    LOW_BUY="低吸买点",
+    EX_DIVIDEND="除权折算",
+    BRIEF_PREMARKET="盘前简报",
+    BRIEF_CLOSE="收盘简报",
+    BRIEF_PLAN="次日计划",
+    OPS_QUOTES="行情中断",
+    OPS_JOB_FAILED="任务失败",
+    OPS_NAS_BACKUP_FAILED="网络备份失败",
+)
+
+
+def workbook(kind, records):
+    import tempfile
+    from urllib.parse import quote
 
     import openpyxl
-    from fastapi.responses import Response
+    from fastapi.responses import StreamingResponse
 
+    name, keys, labels = SHEETS[kind]
     book = openpyxl.Workbook(write_only=True)
-    sheet = book.create_sheet()
-    if records:
-        sheet.append(list(records[0]))
-        for row in records:
-            sheet.append(
-                [
-                    "'" + v if isinstance(v, str) and v.startswith("=") else v
-                    for v in row.values()
-                ]
-            )
-    out = io.BytesIO()
+    sheet = book.create_sheet(name)
+    sheet.append(labels.split())
+
+    def cell(k, v):
+        if v is None:
+            return None
+        if k in (
+            "boardAllowed",
+            "intradayWatchEnabled",
+            "capitalInsufficient",
+            "removedFromToday",
+        ):
+            return "是" if v else "否"
+        if k in (
+            "board",
+            "source",
+            "patternType",
+            "tier",
+            "kronosStatus",
+            "summarySource",
+            "level",
+            "queueType",
+            "signalType",
+            "pushStatus",
+            "side",
+            "sellReason",
+        ):
+            return LABELS.get(v, "其他")
+        if isinstance(v, str) and v.startswith("="):
+            return "'" + v
+        return v
+
+    for row in records:
+        sheet.append([cell(k, row.get(k)) for k in keys.split()])
+    out = tempfile.SpooledTemporaryFile(max_size=1024 * 1024)
     book.save(out)
-    return Response(
-        out.getvalue(),
+    out.seek(0)
+
+    def chunks():
+        with out:
+            while chunk := out.read(65536):
+                yield chunk
+
+    filename = quote(name + "_" + today().replace("-", "") + ".xlsx")
+    return StreamingResponse(
+        chunks(),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={
-            "Content-Disposition": f'attachment; filename="export_{today()}.xlsx"'
-        },
+        headers={"Content-Disposition": "attachment; filename*=UTF-8''" + filename},
     )
