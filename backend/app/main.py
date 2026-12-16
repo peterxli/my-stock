@@ -227,7 +227,14 @@ def dispatch(op, q, r, method):
                     dto(a)
                     for a in rows(
                         c,
-                        "select * from system_job_logs where julianday(created_at)>=julianday('now')-? order by id desc",
+                        """select * from system_job_logs
+                        where julianday(created_at)>=julianday('now')-?
+                          and not (
+                            job_name glob 'paper_pending_*'
+                            or job_name glob 'sentinel_heartbeat_*'
+                            or job_name glob 'internal:*'
+                          )
+                        order by id desc""",
                         q["days"],
                     )
                 ],

@@ -127,7 +127,7 @@ def calendar():
                         name,
                         "".join(lazy_pinyin(name, style=Style.FIRST_LETTER)).upper(),
                         board,
-                        i.get("list_date"),
+                        i.get("list_date") or None,
                         "ST" in name.upper(),
                         "退" in name,
                     ]
@@ -337,8 +337,8 @@ def leaders(m, day, hot, refresh=False):
         members = {
             r[0]
             for r in m.execute(
-                "select thscode from sector_constituents where sector_code=? and updated_at<=?",
-                [code, day],
+                "select thscode from sector_constituents where sector_code=?",
+                [code],
             ).fetchall()
         }
         if members:

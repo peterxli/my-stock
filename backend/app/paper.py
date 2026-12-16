@@ -19,6 +19,13 @@ from .db import (
 )
 
 CAPITAL = D("100000.00")
+PENDING_REASON_LABELS = {
+    "STOP_LOSS": "跌停挂起：红牌止损",
+    "TRAILING_STOP": "跌停挂起：移动止盈",
+    "TIME_STOP": "跌停挂起：时间止损",
+    "TARGET_PROFIT": "跌停挂起：目标止盈",
+}
+PENDING_LABEL_TO_REASON = {v: k for k, v in PENDING_REASON_LABELS.items()}
 
 
 def limits(board, previous):
@@ -283,12 +290,15 @@ def live(s, watches, quotes, allowed):
                     [p["buy_date"], today()],
                 ).fetchone()[0]
                 if pending:
-                    reason = one(
+                    raw = one(
                         c,
                         "select summary from system_job_logs where job_name=? and trade_date=? order by id desc limit 1",
                         "paper_pending_" + p["code"],
                         p["updated_at"][:10],
-                    ).get("summary", "STOP_LOSS")
+                    ).get("summary", "")
+                    reason = PENDING_LABEL_TO_REASON.get(
+                        raw, raw if raw in PENDING_REASON_LABELS else "STOP_LOSS"
+                    )
                 else:
                     reason = exit_reason(p, s, price, days)
                 if reason:
@@ -313,7 +323,9 @@ def live(s, watches, quotes, allowed):
                             dict(
                                 job_name="paper_pending_" + p["code"],
                                 trade_date=today(),
-                                summary=reason,
+                                summary=PENDING_REASON_LABELS.get(
+                                    reason, "跌停挂起：红牌止损"
+                                ),
                                 status="WARN",
                                 created_at=stamp(),
                             ),
@@ -450,6 +462,10 @@ def close():
             "select close from index_daily_bars where index_code='000300.SH' and trade_date=?",
             day,
         ).get("close")
+        if not index or not one(
+            m, "select 1 from daily_bars where trade_date=? limit 1", day
+        ):
+            missing = True
         base = one(
             c,
             "select hs300_close from daily_nav_snapshots where trade_date<? and hs300_close is not null order by trade_date limit 1",

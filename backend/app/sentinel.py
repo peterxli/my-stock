@@ -7,6 +7,7 @@ from . import backup_service, config, funnel, ledger, news, paper
 from .adapters import ths
 from .adapters.quote_router import Router
 from .db import (
+    TZ,
     D,
     db,
     dto,
@@ -514,7 +515,12 @@ def brief(k, label):
 
 BACKOFF = (60, 300, 900)
 tick_lock = threading.Lock()
+paper_close_lock = threading.Lock()
 funnel_future = None
+
+
+def local_time(ts):
+    return datetime.fromisoformat(ts).astimezone(TZ)
 
 
 def notify_failure(name):
@@ -535,6 +541,14 @@ def job(name, fn, day, attempt):
         )
     except Exception:
         state = "FAILED"
+    if state == "SUCCESS":
+        summary = "任务完成"
+    elif state == "WARN" and name == "job_paper_close":
+        summary = "收盘日线或基准尚未就绪，待同步后重试"
+    elif state == "WARN":
+        summary = "部分完成，请检查行情及配置"
+    else:
+        summary = "执行失败，请检查行情及配置"
     with db(True) as c:
         insert(
             c,
@@ -544,15 +558,28 @@ def job(name, fn, day, attempt):
                 status=state,
                 trade_date=day,
                 created_at=now().isoformat(),
-                summary="任务完成"
-                if state == "SUCCESS"
-                else "执行失败，请检查行情及配置",
+                summary=summary,
                 duration_ms=int((time.monotonic() - start) * 1000),
             ),
         )
 
     if state != "SUCCESS" and attempt == 3 and day == today():
         notify_failure(name)
+
+
+def settle_paper_close(day, attempt=1, force_refresh=False):
+    with paper_close_lock:
+        with db() as c:
+            done = one(
+                c,
+                "select 1 from system_job_logs where job_name='job_paper_close' and trade_date=? and status='SUCCESS'",
+                day,
+            )
+        if done:
+            if force_refresh:
+                paper.close()
+            return
+        job("job_paper_close", paper.close, day, attempt)
 
 
 def tick():
@@ -594,17 +621,40 @@ def schedule():
 
     def due(name):
         attempts = jobs.get(name, [])
+        if name == "job_eod_sync":
+            attempts = [
+                r
+                for r in attempts
+                if local_time(r["created_at"]).strftime("%H:%M") >= "16:00"
+            ]
         if not attempts:
             return 1
         if any(r["status"] == "SUCCESS" for r in attempts):
             return 0
+        if name == "job_paper_close":
+            eod_ok = [
+                local_time(r["created_at"])
+                for r in jobs.get("job_eod_sync", [])
+                if r["status"] == "SUCCESS"
+            ]
+            if eod_ok and max(eod_ok) > local_time(attempts[-1]["created_at"]):
+                return 1
+            post = [
+                r
+                for r in attempts
+                if r["status"] == "FAILED"
+                or local_time(r["created_at"]).strftime("%H:%M") >= "16:00"
+            ]
+            if not post:
+                return 1 if t >= "16:00" else 0
+            attempts = post
         n = len(attempts)
         # Recover a restart between committing the third failure and queuing its alert.
         if n >= 3 and f"{day}:SYS:OPS_JOB_FAILED:{name}" not in notified:
             notify_failure(name)
         if n > len(BACKOFF):
             return 0
-        last_attempt = datetime.fromisoformat(attempts[-1]["created_at"])
+        last_attempt = local_time(attempts[-1]["created_at"])
         if clock >= last_attempt + timedelta(seconds=BACKOFF[n - 1]):
             return n + 1
         return 0
@@ -621,8 +671,6 @@ def schedule():
         return
     if t >= "08:50" and (attempt := due("job_ex_dividend_adjust")):
         job("job_ex_dividend_adjust", actions, day, attempt)
-    if t >= "15:15" and "job_paper_close" not in jobs:
-        job("job_paper_close", paper.close, day, 1)
     for k, label in [
         ("premarket", "今日盘前作战速览"),
         ("close", "今日收盘持仓小结"),
@@ -647,3 +695,19 @@ def schedule():
         funnel_future = pool.submit(
             job, "job_funnel_eod", lambda: funnel.execute(run), day, attempt
         )
+    elif (
+        t >= "16:00"
+        and ran
+        and (funnel_future is None or funnel_future.done())
+        and not funnel.lock.locked()
+        and (attempt := due("job_eod_sync"))
+        and config.secret("ths_api_key")
+    ):
+
+        def sync_eod():
+            ths.sync(day)
+            settle_paper_close(day, force_refresh=True)
+
+        funnel_future = pool.submit(job, "job_eod_sync", sync_eod, day, attempt)
+    if t >= "15:15" and (attempt := due("job_paper_close")):
+        settle_paper_close(day, attempt)

@@ -291,11 +291,12 @@ def test_ai_cache_asof(client, monkeypatch):
         )
         assert backtest.signals(m, day, s, True, {}) == baseline
         m.execute("update stock_fundamental_risks set updated_at='2026-12-15'")
-        assert not backtest.signals(m, day, s, True, {})
+        assert backtest.signals(m, day, s, True, {}) == baseline
     r = client.post(
         API + "/backtests",
-        json=body | dict(startDate="2020-01-01", endDate="2020-04-05"),
+        json=body | dict(startDate="2020-01-01", endDate="2020-04-04"),
     )
+    assert r.status_code == 202
     failed = wait(client, r.json()["data"]["id"])
     assert (
         failed["status"] == "FAILED"
@@ -556,9 +557,10 @@ def test_asof_cache_key_and_rr(storage, monkeypatch):
             )
         assert calls == [("small", 8), ("mini", 8), ("small", 5)]
         m.execute("update dim_stocks set updated_at='2026-11-17'")
-        assert not backtest.signals(m, day, s, False, {})
-        m.execute("update dim_stocks set updated_at='2026-11-16'")
+        assert backtest.signals(m, day, s, False, {})
         m.execute("update sector_constituents set updated_at='2026-11-17'")
+        assert backtest.signals(m, day, s, False, {})
+        m.execute("update dim_stocks set list_date='2026-11-17'")
         assert not backtest.signals(m, day, s, False, {})
 
 
@@ -585,3 +587,399 @@ def test_replay_exits(storage):
         win_rate_pct="66.7", profit_loss_ratio="3.00"
     )
     assert max(paper.drawdowns([D("1.2"), D("0.9"), D(1)])) == 25
+
+
+def test_d01_snapshot_refresh_backtest_and_red_gate(client, monkeypatch):
+    history()
+    red_day = "2026-11-10"
+    limit_down_codes = [f"6001{i:02d}" for i in range(35)]
+    future_code = "600999"
+    all_tickers = [
+        dict(ticker=CODE, thscode=TH, name="贵州茅台", list_date="2001-01-01"),
+        dict(
+            ticker=future_code,
+            thscode=future_code + ".SH",
+            name="次新股",
+            list_date="2026-12-01",
+        ),
+        *[
+            dict(
+                ticker=c,
+                thscode=c + ".SH",
+                name=f"跌停样本{idx}",
+                list_date="2020-01-01",
+            )
+            for idx, c in enumerate(limit_down_codes)
+        ],
+    ]
+
+    with db.market() as m:
+        for c in limit_down_codes:
+            m.execute(
+                """insert into daily_bars values
+                (?, '2026-11-09', 10, 10, 10, 10, 10000, 10000000),
+                (?, ?, 9, 9, 9, 9, 10000, 10000000)""",
+                [c + ".SH", c + ".SH", red_day],
+            )
+        m.execute(
+            """insert into daily_bars
+            select ?, trade_date, open, high, low, close, volume, turnover
+            from daily_bars where thscode=?""",
+            [future_code + ".SH", TH],
+        )
+        m.execute(
+            """insert into index_daily_bars(index_code,index_name,index_type,trade_date,close,turnover)
+            values ('000001.SH','000001.SH','BROAD',?,1200,250000000),
+                   ('000300.SH','000300.SH','BROAD',?,1200,250000000),
+                   ('A','A','INDUSTRY',?,1200,250000000)""",
+            [DAY, DAY, DAY],
+        )
+
+    def fake_get(path, **params):
+        if path == "a-share/calendar/trading-days":
+            with db.market() as m:
+                days = [
+                    str(r[0])
+                    for r in m.execute(
+                        "select trade_date from trading_calendar where is_open order by 1"
+                    ).fetchall()
+                ]
+            return {"item": [dict(date=d) for d in days]}
+        if path == "meta/tickers/list":
+            return {"item": all_tickers}
+        if path.endswith("valuations/snapshot"):
+            return {
+                "item": [
+                    dict(thscode=t["thscode"], pe_ttm=15, pb_mrq=2) for t in all_tickers
+                ]
+            }
+        if path.endswith("income-statements-batch"):
+            return {
+                "item": [
+                    dict(
+                        thscode=t["thscode"],
+                        item=[dict(report_date_ms=ths.ms(PREV), net_profit=5000)],
+                    )
+                    for t in all_tickers
+                ]
+            }
+        if path == "news/notice/list":
+            return {"items": []}
+        if path.endswith("ths-stock-list"):
+            return {"item": [dict(thscode=TH), dict(thscode=future_code + ".SH")]}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(ths, "get", fake_get)
+
+    # Refresh all three single-row snapshot tables to today (2026-12-16).
+    ths.calendar()
+    with db.market() as m:
+        ths.fundamentals(m, [TH, future_code + ".SH"], DAY)
+        ths.leaders(m, DAY, set(), refresh=True)
+        assert (
+            str(
+                m.execute(
+                    "select updated_at::date from dim_stocks where thscode=?", [TH]
+                ).fetchone()[0]
+            )
+            >= DAY
+        )
+        assert (
+            str(
+                m.execute(
+                    "select updated_at from stock_fundamental_risks where thscode=?",
+                    [TH],
+                ).fetchone()[0]
+            )
+            == DAY
+        )
+        assert (
+            str(
+                m.execute(
+                    "select updated_at from sector_constituents where thscode=?", [TH]
+                ).fetchone()[0]
+            )
+            == DAY
+        )
+
+    # 1-year FAST_DISCIPLINE backtest must remain non-zero after snapshot refresh.
+    fast_res = client.post(
+        API + "/backtests",
+        json=dict(mode="FAST_DISCIPLINE", startDate="2025-12-16", endDate="2026-12-15"),
+    )
+    assert fast_res.status_code == 202
+    fast = wait(client, fast_res.json()["data"]["id"])
+    assert fast["status"] == "SUCCESS" and fast["totalTrades"] > 0
+
+    # 30-day FULL_KRONOS_AI backtest must remain non-zero after snapshot refresh.
+    def fake_model(stocks, tier):
+        return {
+            item["code"]: dict(
+                status="OK",
+                target="18.50",
+                ms=5,
+                paths=10,
+                points=[dict(lowerBand=10)],
+                device="cpu",
+            )
+            for item in stocks
+        }
+
+    monkeypatch.setattr(backtest.predict, "run", fake_model)
+    ai_res = client.post(
+        API + "/backtests",
+        json=dict(mode="FULL_KRONOS_AI", startDate="2026-11-16", endDate="2026-12-15"),
+    )
+    assert ai_res.status_code == 202
+    ai = wait(client, ai_res.json()["data"]["id"])
+    assert ai["status"] == "SUCCESS" and ai["totalTrades"] > 0
+
+    # Historical day with 35 limit-down stocks must still trigger RED gate (0) after refresh,
+    # and stocks listed after the historical signal date must be excluded.
+    with db.market() as m, db.db() as c:
+        s = db.settings(c)
+        assert backtest.gate(m, red_day, s) == 0
+        sigs = backtest.signals(m, "2026-11-16", s, False, {})
+        assert [o["code"] for o in sigs] == [CODE]
+
+
+def test_d02_system_jobs_filters_internal_and_chinese_summary(
+    client, pick, monkeypatch
+):
+    w, s = pick
+    paper.live(s, [w], {TH: ("10", "0")}, True)
+    with db.db(True) as c:
+        paper.heartbeat(c, w, s["watchlist_poll_interval_sec"])
+        db.insert(
+            c,
+            "system_job_logs",
+            dict(
+                job_name="internal:state_probe",
+                trade_date=DAY,
+                status="SUCCESS",
+                summary="内部探针",
+                created_at=db.stamp(),
+            ),
+        )
+        db.insert(
+            c,
+            "system_job_logs",
+            dict(
+                job_name="job_eod_sync",
+                trade_date=DAY,
+                status="SUCCESS",
+                summary="收盘行情同步完成",
+                created_at=db.stamp(),
+            ),
+        )
+    clock(monkeypatch, 17)
+    paper.live(s, [], {TH: ("9", "-10")}, True)
+
+    with db.db() as c:
+        pending_row = db.one(
+            c,
+            "select * from system_job_logs where job_name=? order by id desc limit 1",
+            "paper_pending_" + CODE,
+        )
+        assert pending_row and "STOP_LOSS" not in pending_row["summary"]
+
+    res = client.get(API + "/system/jobs?days=7")
+    assert res.status_code == 200
+    jobs = res.json()["data"]["jobs"]
+    assert jobs and any(j["jobName"] == "job_eod_sync" for j in jobs)
+    forbidden_prefixes = ("paper_pending_", "sentinel_heartbeat_", "internal:")
+    forbidden_tokens = (
+        "STOP_LOSS",
+        "TRAILING_STOP",
+        "TIME_STOP",
+        "TARGET_PROFIT",
+        "LOW_BUY",
+    )
+    for item in jobs:
+        assert not item["jobName"].startswith(forbidden_prefixes)
+        for token in forbidden_tokens:
+            assert token not in item["jobName"]
+            assert token not in item["summary"]
+
+    # Next trading day open out of limit-down must still restore STOP_LOSS reason and sell.
+    clock(monkeypatch, 18)
+    paper.live(s, [], {TH: ("9.1", "1.11")}, False)
+    trades = client.get(API + "/paper/trades").json()["data"]["items"]
+    assert trades[0]["matchMode"] == "LIMIT_DOWN_NEXT_OPEN"
+    assert trades[0]["triggerReason"] == "STOP_LOSS"
+
+    # Backward compatibility: legacy raw enum in paper_pending_* still decodes cleanly.
+    clock(monkeypatch, 21)
+    paper.live(s, [w], {TH: ("10", "0")}, True)
+    with db.db(True) as c:
+        db.update(
+            c,
+            "paper_positions",
+            dict(
+                buy_date="2026-12-18",
+                pending_limit_down_sell=1,
+                updated_at="2026-12-21T10:00:00+08:00",
+            ),
+            "code=?",
+            CODE,
+        )
+        db.insert(
+            c,
+            "system_job_logs",
+            dict(
+                job_name="paper_pending_" + CODE,
+                trade_date="2026-12-21",
+                summary="TRAILING_STOP",
+                status="WARN",
+                created_at="2026-12-21T10:00:00+08:00",
+            ),
+        )
+    clock(monkeypatch, 22)
+    paper.live(s, [], {TH: ("9.5", "2.0")}, False)
+    trades = client.get(API + "/paper/trades").json()["data"]["items"]
+    assert trades[0]["matchMode"] == "LIMIT_DOWN_NEXT_OPEN"
+    assert trades[0]["triggerReason"] == "TRAILING_STOP"
+
+
+@pytest.mark.parametrize("with_ths_sync", [False, True])
+def test_d03_paper_close_retry_after_manual_and_late_bars(
+    client, pick, monkeypatch, with_ths_sync
+):
+    w, s = pick
+    # Seed previous day's HS300 baseline so hs300_return_pct is verifiable.
+    with db.db(True) as c:
+        c.execute(
+            "insert into daily_nav_snapshots(trade_date,real_total_assets,real_return_pct,paper_total_assets,paper_return_pct,hs300_close,hs300_return_pct) values(?,?,?,?,?,?,?)",
+            (PREV, "100000.00", "0.00", "100000.00", "0.00", "3900.00", "0.00"),
+        )
+        db.update(
+            c, "system_settings", dict(dingtalk_webhook_url="https://example.invalid")
+        )
+        # Simulate intraday disconnect: only a 09:30 heartbeat, leaving a gap.
+        clock(monkeypatch, 16, 9, 30)
+        paper.heartbeat(c, w, s["watchlist_poll_interval_sec"])
+
+    # Daytime MANUAL funnel run happened (pick already created a MANUAL SUCCESS run for DAY).
+    with db.db() as c:
+        assert db.one(
+            c,
+            "select id from funnel_runs where trade_date=? and trigger_type='MANUAL'",
+            DAY,
+        )
+
+    def insert_eod_bars():
+        with db.market() as m:
+            m.execute(
+                "insert or replace into daily_bars values (?, ?, 10.1, 10.2, 9.5, 10.0, 10000, 200000000)",
+                [TH, DAY],
+            )
+            m.execute(
+                "insert or replace into index_daily_bars(index_code,index_name,index_type,trade_date,close) values ('000300.SH','沪深300','BROAD',?,4095.0)",
+                [DAY],
+            )
+
+    if with_ths_sync:
+        monkeypatch.setattr(config, "secret", lambda _: "fixture")
+        monkeypatch.setattr(ths, "calendar", lambda: None)
+        monkeypatch.setattr(ths, "download", lambda _: None)
+        monkeypatch.setattr(sentinel.pool, "submit", lambda fn, *a, **kw: fn(*a, **kw))
+        monkeypatch.setattr(
+            ths, "sync", lambda d: insert_eod_bars() or ({}, set(), (0, 0))
+        )
+
+    # 15:15: EOD bars & HS300 have NOT arrived yet -> job_paper_close logs WARN.
+    clock(monkeypatch, 16, 15, 15)
+    sentinel.tick()
+    with db.db() as c:
+        statuses = [
+            r["status"]
+            for r in db.rows(
+                c,
+                "select status from system_job_logs where job_name='job_paper_close' and trade_date=? order by id",
+                DAY,
+            )
+        ]
+        assert statuses == ["WARN"]
+        snap = db.one(c, "select * from daily_nav_snapshots where trade_date=?", DAY)
+        assert snap["hs300_close"] is None
+
+    # Multiple ticks between 15:16 and 15:55 must NOT exhaust retry budget or fire OPS_JOB_FAILED.
+    for h, minute in [(15, 16), (15, 21), (15, 36), (15, 55)]:
+        clock(monkeypatch, 16, h, minute)
+        sentinel.tick()
+    with db.db() as c:
+        assert not db.rows(
+            c, "select * from alert_logs where signal_type='OPS_JOB_FAILED'"
+        )
+        assert not db.rows(c, "select * from paper_trades")
+
+    # 16:00: EOD bars & HS300 arrive (via DuckDB sync or independent job_eod_sync).
+    if not with_ths_sync:
+        insert_eod_bars()
+    clock(monkeypatch, 16, 16, 0)
+    sentinel.tick()
+
+    with db.db() as c:
+        statuses = [
+            r["status"]
+            for r in db.rows(
+                c,
+                "select status from system_job_logs where job_name='job_paper_close' and trade_date=? order by id",
+                DAY,
+            )
+        ]
+        assert statuses == ["WARN", "SUCCESS"]
+        trades = db.rows(c, "select * from paper_trades where trade_date=?", DAY)
+        assert len(trades) == 1 and trades[0]["match_mode"] == "EOD_BACKFILL"
+        snap = db.one(c, "select * from daily_nav_snapshots where trade_date=?", DAY)
+        assert snap["hs300_close"] == "4095.00" and snap["hs300_return_pct"] == "5.00"
+        cash_after = paper.balance(c)
+
+    # Repeat ticks and direct paper.close() must remain strictly idempotent.
+    clock(monkeypatch, 16, 16, 5)
+    sentinel.tick()
+    assert paper.close() == "SUCCESS"
+    with db.db() as c:
+        trades = db.rows(c, "select * from paper_trades where trade_date=?", DAY)
+        assert len(trades) == 1
+        assert paper.balance(c) == cash_after
+        success_logs = db.rows(
+            c,
+            "select * from system_job_logs where job_name='job_paper_close' and trade_date=? and status='SUCCESS'",
+            DAY,
+        )
+        assert len(success_logs) == 1
+
+
+def test_d04_ai_backtest_95_inclusive_days_boundary(client, monkeypatch):
+    history()
+    monkeypatch.setattr(
+        backtest.predict,
+        "run",
+        lambda stocks, tier: {
+            item["code"]: dict(
+                status="OK",
+                target="18.00",
+                ms=5,
+                paths=10,
+                points=[dict(lowerBand=10)],
+                device="cpu",
+            )
+            for item in stocks
+        },
+    )
+    # 2026-09-11 ~ 2026-12-15 = 96 inclusive calendar days -> 400 VALIDATION_ERROR.
+    over = client.post(
+        API + "/backtests",
+        json=dict(mode="FULL_KRONOS_AI", startDate="2026-09-11", endDate="2026-12-15"),
+    )
+    assert over.status_code == 400 and over.json()["code"] == "VALIDATION_ERROR"
+
+    # 2026-09-12 ~ 2026-12-15 = 95 inclusive calendar days -> 202 accepted.
+    exact = client.post(
+        API + "/backtests",
+        json=dict(mode="FULL_KRONOS_AI", startDate="2026-09-12", endDate="2026-12-15"),
+    )
+    assert exact.status_code == 202
+    done = wait(client, exact.json()["data"]["id"])
+    assert done["status"] == "SUCCESS"

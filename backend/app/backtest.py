@@ -34,11 +34,11 @@ def view(r):
 
 
 def start(r):
-    days = (
+    span = (
         date.fromisoformat(r["end_date"]) - date.fromisoformat(r["start_date"])
-    ).days
-    if days < 0 or r["mode"] == "FULL_KRONOS_AI" and days > 95:
-        raise Error("endDate", "日期范围无效，AI 模式日期差最多 95 天")
+    ).days + 1
+    if span < 1 or r["mode"] == "FULL_KRONOS_AI" and span > 95:
+        raise Error("endDate", "日期范围无效，AI 模式最多支持 95 个自然日（含首尾）")
     amount(r.get("initial_capital", "100000.00"), "initial_capital")
     for k in (
         "max_single_position_pct",
@@ -194,15 +194,14 @@ def forecasts(m, day, s, signals):
 
 
 def candidates(m, day, s, sectors, held, ai):
-    # Point-in-time joins are mandatory. Missing historical ST or financial
-    # snapshots must never be replaced with the latest risk assessment.
+    # Time-series isolation applies to bars, index bars, ex_date, and list_date;
+    # dim_stocks, stock_fundamental_risks, and sector_constituents are single-row snapshots.
     universe = rows(
         m,
         """select d.*, f.* exclude(thscode,updated_at)
         from dim_stocks d join stock_fundamental_risks f using(thscode)
-        where d.updated_at::date<=? and f.updated_at<=?
+        where (d.list_date is null or d.list_date<=?)
         and d.thscode in (select unnest(?::varchar[])) order by code""",
-        day,
         day,
         list(sectors),
     )
@@ -302,7 +301,7 @@ def gate(m, day, s):
         return 0 if snapshot["level"] == "RED" else snapshot["suggested_pos_max"]
     count = m.execute(
         """with b as (select thscode,trade_date,close,lag(close) over(partition by thscode order by trade_date) prev from daily_bars where trade_date between ?::date-10 and ?)
-    select count(*) from b join dim_stocks using(thscode) where trade_date=? and updated_at::date<=? and close<=round(prev::decimal(18,4)*case board when 'MAIN' then 0.9 when 'BSE' then 0.7 else 0.8 end,2)""",
+    select count(*) from b join dim_stocks using(thscode) where trade_date=? and (list_date is null or list_date<=?) and close<=round(prev::decimal(18,4)*case when board='MAIN' and (is_st or upper(name) like '%ST%') then 0.95 when board='MAIN' then 0.9 when board='BSE' then 0.7 else 0.8 end,2)""",
         [day, day, day, day],
     ).fetchone()[0]
     temp = funnel.closing(m, s, day, (0, count))

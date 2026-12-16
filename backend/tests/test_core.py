@@ -534,8 +534,14 @@ def test_every_operation(client, monkeypatch, storage):
     call(
         "createBacktest", {"mode": "FAST_DISCIPLINE", "startDate": PREV, "endDate": DAY}
     )
+    for _ in range(200):
+        if (
+            call("getBacktestDetail")["status"] != "RUNNING"
+            and not funnel.lock.locked()
+        ):
+            break
+        time.sleep(0.05)
     for op in [
-        "getBacktestDetail",
         "listBacktests",
         "listBacktestTrades",
         "exportBacktestTrades",

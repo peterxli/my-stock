@@ -153,8 +153,7 @@ def universe(m, day, code=None):
         m,
         """with b as (select *,row_number() over(partition by thscode order by trade_date desc) n from daily_bars where trade_date between ?::date-180 and ?),
  a as (select thscode,max(trade_date) last_day,max(close) filter(n=1) latest,sum(turnover::decimal(22,2)) filter(n<=20) liquidity,count(*) cnt from b where n<=60 group by 1)
- select d.*,a.* exclude(thscode),f.* exclude(thscode,updated_at),f.updated_at risk_date from dim_stocks d left join a using(thscode) left join stock_fundamental_risks f on d.thscode=f.thscode and f.updated_at<=? where (? is null or code=?)""",
-        day,
+ select d.*,a.* exclude(thscode),f.* exclude(thscode,updated_at),f.updated_at risk_date from dim_stocks d left join a using(thscode) left join stock_fundamental_risks f on d.thscode=f.thscode where (? is null or code=?)""",
         day,
         day,
         code,
@@ -399,18 +398,24 @@ def screen(i, day, sync):
         ).get("level")
     if sync:
         main, streak, limits = ths.sync(day)
-        if day == today():
-            from . import paper
-            from .db import now
-
-            if now().strftime("%H:%M") >= "15:15":
-                paper.close()
         with db(True) as c:
             insert(
                 c,
                 "system_job_logs",
-                dict(job_name="job_eod_sync", trade_date=day, status="SUCCESS"),
+                dict(
+                    job_name="job_eod_sync",
+                    trade_date=day,
+                    status="SUCCESS",
+                    summary="收盘行情同步完成",
+                    created_at=stamp(),
+                ),
             )
+        if day == today():
+            from . import sentinel
+            from .db import now
+
+            if now().strftime("%H:%M") >= "15:15":
+                sentinel.settle_paper_close(day, force_refresh=True)
     with market() as m:
         if not sync:
             main, streak, limits = ths.leaders(m, day, set()), set(), None
