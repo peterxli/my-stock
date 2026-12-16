@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.mystock.server</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>{{REPO_ROOT}}/backend/.venv/bin/uvicorn</string>
+    <string>app.main:app</string>
+    <string>--host</string>
+    <string>0.0.0.0</string>
+    <string>--port</string>
+    <string>8686</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>{{REPO_ROOT}}/backend</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>{{HOME}}</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>MY_STOCK_HOST</key>
+    <string>0.0.0.0</string>
+    <key>MY_STOCK_PORT</key>
+    <string>8686</string>
+    <key>MY_STOCK_VENDOR_ROOT</key>
+    <string>{{REPO_ROOT}}</string>
+    <key>MY_STOCK_DATA_DIR</key>
+    <string>{{REPO_ROOT}}/data</string>
+    <key>MY_STOCK_SECRET_KEY_FILE</key>
+    <string>{{HOME}}/.config/my_stock/master.key</string>
+    <key>MY_STOCK_MASTER_KEY_PATH</key>
+    <string>{{HOME}}/.config/my_stock/master.key</string>
+    <key>MY_STOCK_KRONOS_DEVICE</key>
+    <string>auto</string>
+    <key>MY_STOCK_LOG_LEVEL</key>
+    <string>INFO</string>
+    <key>TZ</key>
+    <string>Asia/Shanghai</string>
+  </dict>
+
+  <key>StandardOutPath</key>
+  <string>{{REPO_ROOT}}/data/logs/launchd.stdout.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>{{REPO_ROOT}}/data/logs/launchd.stderr.log</string>
+</dict>
+</plist>
