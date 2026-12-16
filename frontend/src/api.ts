@@ -1,0 +1,164 @@
+import { ref, shallowRef, watchEffect, onScopeDispose } from "vue";
+import { defineStore } from "pinia";
+import {
+  routes,
+  type Operations,
+  type ErrorResponse,
+  type TradeSide,
+} from "./contract";
+export const errors: Record<string, string> = {
+  VALIDATION_ERROR: "请核对输入内容",
+  T1_INSUFFICIENT: "今日可卖股数不足",
+  LOT_SIZE_INVALID: "股数不符合整手规则",
+  TASK_CONFLICT: "已有选股或回测任务运行中",
+  NOT_FOUND: "暂无对应记录",
+  UPSTREAM_ERROR: "上游服务暂不可用",
+};
+export class Fault extends Error {
+  constructor(
+    public code: string,
+    public fields: Record<string, string> = {},
+    message = "",
+  ) {
+    super(message || errors[code] || "请求失败，请稍后重试");
+  }
+}
+export async function api<K extends keyof Operations>(
+  key: K,
+  ...args: {} extends Operations[K]["params"]
+    ? [Operations[K]["params"]?]
+    : [Operations[K]["params"]]
+): Promise<Operations[K]["result"]> {
+  const [method, path] = routes[key];
+  let url = String(path);
+  const query = new URLSearchParams();
+  const { body, ...params } = (args[0] ?? {}) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(params)) {
+    if (v == null || v === "") continue;
+    if (url.includes("{" + k + "}"))
+      url = url.replace("{" + k + "}", encodeURIComponent(String(v)));
+    else query.set(k, String(v));
+  }
+  try {
+    const r = await fetch("/api/v1" + url + (query.size ? "?" + query : ""), {
+      method,
+      headers: body ? { "Content-Type": "application/json" } : {},
+      body: JSON.stringify(body),
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(65000),
+    });
+    if (
+      r.ok &&
+      key.startsWith("export") &&
+      r.headers.get("content-type")?.includes("spreadsheetml")
+    )
+      return await r.blob();
+    const payload = await r.json();
+    if (!r.ok || payload.code !== "OK") {
+      const e = payload as ErrorResponse;
+      const sensitive = /Settings|^test|Path|Backup/i.test(key);
+      throw new Fault(
+        e.code,
+        Object.fromEntries(
+          (e.data?.fieldErrors ?? []).map((f) => [
+            f.field,
+            sensitive ? "请核对此项设置" : f.message,
+          ]),
+        ),
+        sensitive ? "" : e.message,
+      );
+    }
+    return payload.data;
+  } catch (e) {
+    if (e instanceof Fault) throw e;
+    throw new Fault(
+      "NETWORK",
+      {},
+      method === "GET"
+        ? "网络或服务异常，请重试"
+        : "请求结果未知，请刷新核对后再操作",
+    );
+  }
+}
+export function resource<T>(load: () => Promise<T>) {
+  const data = shallowRef<T>(),
+    error = ref(""),
+    loading = ref(false),
+    version = ref(0);
+  watchEffect((cancel) => {
+    version.value;
+    let active = true;
+    cancel(() => (active = false));
+    error.value = "";
+    loading.value = true;
+    load()
+      .then((v) => {
+        if (active) data.value = v;
+      })
+      .catch((e) => {
+        if (active) error.value = e.message;
+      })
+      .finally(() => {
+        if (active) loading.value = false;
+      });
+  });
+  return { data, error, loading, retry: () => version.value++ };
+}
+export function poll(ms: number, fn: () => void) {
+  const id = setInterval(() => {
+    if (!document.hidden) fn();
+  }, ms);
+  onScopeDispose(() => clearInterval(id));
+}
+export interface Seed {
+  code?: string;
+  name?: string;
+  latestPrice?: string | null;
+  latestClose?: string;
+  stopLossPrice?: string | null;
+  targetPrice?: string | null;
+  targetProfitPrice?: string;
+  suggestedShares?: number;
+}
+export const useDesk = defineStore("desk", () => {
+  const dark = ref(window.localStorage.getItem("theme") === "dark"),
+    notice = ref(""),
+    revision = ref(0),
+    trade = ref<{ seed: Seed; side: TradeSide | "risk" }>(),
+    busy = ref(false);
+  let timer: number;
+  function tell(msg: string) {
+    notice.value = msg;
+    clearTimeout(timer);
+    timer = window.setTimeout(() => (notice.value = ""), 6000);
+  }
+  async function act(fn: () => Promise<string | void>) {
+    if (busy.value) return;
+    busy.value = true;
+    try {
+      tell((await fn()) || "已更新");
+    } catch (e) {
+      tell((e as Error).message);
+    } finally {
+      busy.value = false;
+    }
+  }
+  function book(seed: Seed = {}, side: TradeSide | "risk" = "BUY") {
+    trade.value = { seed, side };
+  }
+  return { dark, trade, notice, revision, book, tell, act, busy };
+});
+export function date(offset = 0) {
+  return new Date(Date.now() + offset * 86400000).toLocaleDateString("sv-SE", {
+    timeZone: "Asia/Shanghai",
+  });
+}
+export function download(blob: Blob, title: string) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = title + "_" + date().replaceAll("-", "") + ".xlsx";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  return "已导出：" + a.download;
+}
