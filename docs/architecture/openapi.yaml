@@ -1,0 +1,2184 @@
+openapi: 3.1.0
+info:
+  title: 个人 A 股智能盯盘与波段决策平台 (my_stock) REST API
+  version: 1.0.0
+  description: |
+    唯一事实来源（SSOT）。严格对齐 PRD V1.2 五大一级菜单：
+    1. 今日作战台（Dashboard）
+    2. 选股与自选池（Screener / Watchlist / Stock Detail）
+    3. 盯盘警报与钉钉推送（Sentinel / Alerts）
+    4. 双账本与历史回测（Portfolio / Paper Trading / Backtest）
+    5. 系统配置中心（Settings / Health / Backup）
+    所有 JSON 字段统一 camelCase，金融价格/金额字符串严格十进制（2~3位小数）或数值，
+    外部密钥字段仅支持只写更新与前4后4脱敏预览（严禁明文回显）。
+servers:
+  - url: /api/v1
+    description: 同源内网托管路径（WireGuard / 局域网，默认端口 8686）
+
+tags:
+  - name: System
+    description: 系统健康、数据源与主机监控、备份管理
+  - name: Dashboard
+    description: 今日作战台聚合视图与手动刷新
+  - name: Screener
+    description: 四层漏斗选股、候选池、自选股与单股 K 线/Kronos 预测详情
+  - name: Alerts
+    description: 盘中盯盘哨兵控制、警报流水、单票静默与钉钉推送
+  - name: Portfolio
+    description: 我的实盘持仓账本（5秒记账、T+1管理、交割单与导出）
+  - name: Paper
+    description: 10万系统自动模拟验钞仓与双账本净值对比
+  - name: Backtest
+    description: 双模式历史策略回测器与明细导出
+  - name: Settings
+    description: 系统配置中心、连通性测试与默认值恢复
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: 系统健康检查与主机资源指标
+      operationId: getHealth
+      responses:
+        '200':
+          description: 健康状态
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthApiResponse'
+
+  /dashboard:
+    get:
+      tags: [Dashboard]
+      summary: 今日作战台首屏聚合数据（温度计 + 哨兵状态 + 实盘持仓卡 + 今日 Top 候选）
+      operationId: getDashboard
+      responses:
+        '200':
+          description: 聚合成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DashboardApiResponse'
+
+  /dashboard/refresh-quotes:
+    post:
+      tags: [Dashboard]
+      summary: 立即刷新持仓与观察池实时行情快照
+      operationId: refreshQuotesNow
+      responses:
+        '200':
+          description: 刷新结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuoteRefreshApiResponse'
+
+  /screener/runs/latest:
+    get:
+      tags: [Screener]
+      summary: 获取最近一次盘后四层漏斗统计与生效板块
+      operationId: getLatestFunnelRun
+      responses:
+        '200':
+          description: 漏斗统计
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FunnelRunApiResponse'
+
+  /screener/runs/trigger:
+    post:
+      tags: [Screener]
+      summary: 手动触发盘后数据同步与四层漏斗选股（含 Kronos 子进程推理）
+      operationId: triggerFunnelRun
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TriggerFunnelRequest'
+      responses:
+        '202':
+          description: 已接受异步执行
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FunnelRunApiResponse'
+        '409':
+          description: 当前已有选股或 AI 回测任务运行中
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /screener/candidates:
+    get:
+      tags: [Screener]
+      summary: 分页查询今日精选池（支持关键字、来源、形态、板块多选、仅看盈亏比>=2.0与折叠接近达标区）
+      operationId: listScreenerCandidates
+      parameters:
+        - name: tradeDate
+          in: query
+          schema: { type: string, format: date }
+        - name: keyword
+          in: query
+          schema: { type: string }
+        - name: sources
+          in: query
+          description: 逗号分隔多选：SYSTEM,WATCHLIST,BOTH
+          schema: { type: string }
+        - name: patterns
+          in: query
+          description: 逗号分隔多选：PULLBACK,BREAKOUT,WATCHING
+          schema: { type: string }
+        - name: sectors
+          in: query
+          description: 逗号分隔主线板块多选
+          schema: { type: string }
+        - name: tier
+          in: query
+          schema:
+            $ref: '#/components/schemas/CandidateTier'
+        - name: minRrOnly
+          in: query
+          schema: { type: boolean, default: false }
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: pageSize
+          in: query
+          schema: { type: integer, enum: [50, 200], default: 50 }
+      responses:
+        '200':
+          description: 候选分页列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CandidatePageApiResponse'
+
+  /screener/candidates/export:
+    get:
+      tags: [Screener]
+      summary: 导出当前筛选条件下的精选候选池为 Excel (.xlsx)
+      operationId: exportScreenerCandidates
+      parameters:
+        - name: tradeDate
+          in: query
+          schema: { type: string, format: date }
+        - name: keyword
+          in: query
+          schema: { type: string }
+        - name: sources
+          in: query
+          schema: { type: string }
+        - name: patterns
+          in: query
+          schema: { type: string }
+        - name: sectors
+          in: query
+          schema: { type: string }
+        - name: minRrOnly
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Excel 文件流
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+
+  /screener/candidates/{candidateId}/watch-toggle:
+    patch:
+      tags: [Screener]
+      summary: 切换候选股今日盘中盯盘开关或移出今日观察
+      operationId: toggleCandidateWatch
+      parameters:
+        - name: candidateId
+          in: path
+          required: true
+          schema: { type: integer }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CandidateWatchToggleRequest'
+      responses:
+        '200':
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CandidateApiResponse'
+
+  /screener/l1-checks/{code}:
+    get:
+      tags: [Screener]
+      summary: 查询任意 A 股在最近一次盘后选股中的第 1 层 6 项排雷通过/剔除白话原因
+      operationId: getStockL1Check
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[0-9]{6}$' }
+        - name: runId
+          in: query
+          schema: { type: integer }
+      responses:
+        '200':
+          description: 排雷体检详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/L1CheckDetailApiResponse'
+
+  /stocks/search:
+    get:
+      tags: [Screener]
+      summary: 股票联想检索（支持 6 位代码、中文名、拼音首字母）
+      operationId: searchStocks
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 30, default: 15 }
+      responses:
+        '200':
+          description: 匹配标的列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockSearchApiResponse'
+
+  /stocks/{code}/detail:
+    get:
+      tags: [Screener]
+      summary: 单股详情页（60~120日真实日K + 均线 + Kronos 5~10日预测通道带 + 排雷清单 + 三句大白话 + 公告快讯解读）
+      operationId: getStockDetail
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[0-9]{6}$' }
+        - name: bars
+          in: query
+          schema: { type: integer, enum: [60, 120], default: 120 }
+      responses:
+        '200':
+          description: 单股完整投研数据
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StockDetailApiResponse'
+        '404':
+          description: 未找到该 A 股标的
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /watchlist:
+    get:
+      tags: [Screener]
+      summary: 查询我的自选观察股列表（带最新评估与板块提示）
+      operationId: listWatchlist
+      parameters:
+        - name: keyword
+          in: query
+          schema: { type: string }
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: pageSize
+          in: query
+          schema: { type: integer, enum: [50, 200], default: 50 }
+      responses:
+        '200':
+          description: 自选股分页
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WatchlistPageApiResponse'
+    post:
+      tags: [Screener]
+      summary: 添加我的自选观察股（未开板块需确认后仍可加入仅作观察）
+      operationId: addWatchlistItem
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WatchlistCreateRequest'
+      responses:
+        '201':
+          description: 添加成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WatchlistItemApiResponse'
+        '409':
+          description: 该股票已在自选池中
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /watchlist/{code}:
+    put:
+      tags: [Screener]
+      summary: 修改自选股自定义低吸区间、自定义止损价与盘中盯盘开关
+      operationId: updateWatchlistItem
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[0-9]{6}$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WatchlistUpdateRequest'
+      responses:
+        '200':
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WatchlistItemApiResponse'
+    delete:
+      tags: [Screener]
+      summary: 移出自选观察股
+      operationId: deleteWatchlistItem
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[0-9]{6}$' }
+      responses:
+        '200':
+          description: 移出成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmptyOkResponse'
+
+  /sentinel/status:
+    get:
+      tags: [Alerts]
+      summary: 获取盘中盯盘哨兵运行态、双源健康灯、当前静默标的与今日统计
+      operationId: getSentinelStatus
+      responses:
+        '200':
+          description: 哨兵状态
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SentinelStatusApiResponse'
+
+  /sentinel/control:
+    post:
+      tags: [Alerts]
+      summary: 手动暂停/恢复盘中巡检或立即触发单轮巡检
+      operationId: controlSentinel
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SentinelControlRequest'
+      responses:
+        '200':
+          description: 操作结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SentinelStatusApiResponse'
+
+  /alerts:
+    get:
+      tags: [Alerts]
+      summary: 分页查询盘中盯盘警报与钉钉推送流水
+      operationId: listAlerts
+      parameters:
+        - name: startDate
+          in: query
+          schema: { type: string, format: date }
+        - name: endDate
+          in: query
+          schema: { type: string, format: date }
+        - name: keyword
+          in: query
+          schema: { type: string }
+        - name: levels
+          in: query
+          description: 逗号分隔多选：RED,ORANGE,GREEN,BLUE
+          schema: { type: string }
+        - name: signalTypes
+          in: query
+          schema: { type: string }
+        - name: pushStatuses
+          in: query
+          description: 逗号分隔多选：DELIVERED,SUPPRESSED,MUTED,FAILED,SKIPPED_NO_WEBHOOK
+          schema: { type: string }
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: pageSize
+          in: query
+          schema: { type: integer, enum: [50, 200], default: 50 }
+      responses:
+        '200':
+          description: 警报分页
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlertPageApiResponse'
+
+  /alerts/export:
+    get:
+      tags: [Alerts]
+      summary: 导出当前筛选条件的全部警报流水为 Excel (.xlsx)
+      operationId: exportAlerts
+      parameters:
+        - name: startDate
+          in: query
+          schema: { type: string, format: date }
+        - name: endDate
+          in: query
+          schema: { type: string, format: date }
+        - name: keyword
+          in: query
+          schema: { type: string }
+        - name: levels
+          in: query
+          schema: { type: string }
+        - name: signalTypes
+          in: query
+          schema: { type: string }
+        - name: pushStatuses
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: Excel 文件流
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+
+  /alerts/{alertId}/resend:
+    post:
+      tags: [Alerts]
+      summary: 手动重发单条钉钉警报卡片
+      operationId: resendAlert
+      parameters:
+        - name: alertId
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200':
+          description: 重发结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlertItemApiResponse'
+
+  /alerts/mutes/{code}:
+    put:
+      tags: [Alerts]
+      summary: 设置或取消单票当日静默（次一交易日自动恢复）
+      operationId: setDailyMute
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[0-9]{6}$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DailyMuteRequest'
+      responses:
+        '200':
+          description: 静默设置结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmptyOkResponse'
+
+  /portfolio/overview:
+    get:
+      tags: [Portfolio]
+      summary: 获取实盘资金概览（总本金/市值/可用现金/总浮盈亏/已实现净盈亏/仓位占比与超限提示）及当前持仓列表
+      operationId: getPortfolioOverview
+      responses:
+        '200':
+          description: 实盘概览与持仓
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioOverviewApiResponse'
+
+  /portfolio/trades:
+    get:
+      tags: [Portfolio]
+      summary: 分页查询实盘历史交割单与复盘明细
+      operationId: listPortfolioTrades
+      parameters:
+        - name: code
+          in: query
+          schema: { type: string }
+        - name: startDate
+          in: query
+          schema: { type: string, format: date }
+        - name: endDate
+          in: query
+          schema: { type: string, format: date }
+        - name: pnlFilter
+          in: query
+          schema: { type: string, enum: [ALL, PROFIT, LOSS], default: ALL }
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: pageSize
+          in: query
+          schema: { type: integer, enum: [50, 200], default: 50 }
+      responses:
+        '200':
+          description: 交割单分页
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioTradePageApiResponse'
+    post:
+      tags: [Portfolio]
+      summary: 5秒一键记账（买入/加仓/卖出），严格执行100股整手、T+1拦截、加仓止损只上不下及实时入盯盘队列
+      operationId: createPortfolioTrade
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PortfolioTradeCreateRequest'
+      responses:
+        '201':
+          description: 记账成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioTradeCreateApiResponse'
+        '400':
+          description: 表单业务规则拦截（如非100股整数倍、T+1可卖不足、止损>=成交价等）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /portfolio/trades/export:
+    get:
+      tags: [Portfolio]
+      summary: 导出实盘历史交割单为 Excel (.xlsx)
+      operationId: exportPortfolioTrades
+      parameters:
+        - name: code
+          in: query
+          schema: { type: string }
+        - name: startDate
+          in: query
+          schema: { type: string, format: date }
+        - name: endDate
+          in: query
+          schema: { type: string, format: date }
+        - name: pnlFilter
+          in: query
+          schema: { type: string, enum: [ALL, PROFIT, LOSS], default: ALL }
+      responses:
+        '200':
+          description: Excel 文件流
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+
+  /portfolio/trades/{tradeId}:
+    delete:
+      tags: [Portfolio]
+      summary: 单笔撤销/误录删除交割单并自动全量重算持仓、T+1批次与资金
+      operationId: deletePortfolioTrade
+      parameters:
+        - name: tradeId
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200':
+          description: 撤销并重算成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioOverviewApiResponse'
+        '400':
+          description: 撤销后将导致后续历史卖出出现负持仓
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /portfolio/positions/{code}/discipline:
+    patch:
+      tags: [Portfolio]
+      summary: 单独调整实盘持仓的铁律止损价、第一目标止盈价或移动止盈开关
+      operationId: updatePositionDiscipline
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[0-9]{6}$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PositionDisciplineUpdateRequest'
+      responses:
+        '200':
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioPositionApiResponse'
+
+  /portfolio/fee-preview:
+    post:
+      tags: [Portfolio]
+      summary: 记账弹窗实时预计算交易税费（佣金最低5元 + 过户费 + 卖出印花税）
+      operationId: previewTradeFee
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FeePreviewRequest'
+      responses:
+        '200':
+          description: 预计算结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeePreviewApiResponse'
+
+  /paper/overview:
+    get:
+      tags: [Paper]
+      summary: 获取 10 万系统自动模拟验钞仓概览、6 大指标、当前模拟持仓及与实盘/沪深 300 收益对比曲线
+      operationId: getPaperOverview
+      responses:
+        '200':
+          description: 模拟仓概览
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaperOverviewApiResponse'
+
+  /paper/trades:
+    get:
+      tags: [Paper]
+      summary: 分页查询 10 万模拟仓自动交割明细
+      operationId: listPaperTrades
+      parameters:
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: pageSize
+          in: query
+          schema: { type: integer, enum: [50, 200], default: 50 }
+      responses:
+        '200':
+          description: 模拟交割分页
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaperTradePageApiResponse'
+
+  /paper/reset:
+    post:
+      tags: [Paper]
+      summary: 重置 10 万系统模拟仓（清空历史模拟记录重新从 100,000 元起跑，绝不影响实盘账本）
+      operationId: resetPaperAccount
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfirmActionRequest'
+      responses:
+        '200':
+          description: 重置成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaperOverviewApiResponse'
+
+  /backtests:
+    get:
+      tags: [Backtest]
+      summary: 查询历史回测运行记录列表
+      operationId: listBacktests
+      parameters:
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: pageSize
+          in: query
+          schema: { type: integer, enum: [50, 200], default: 50 }
+      responses:
+        '200':
+          description: 回测列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BacktestRunPageApiResponse'
+    post:
+      tags: [Backtest]
+      summary: 发起双模式历史回测（快速纪律回测 1~2年 / 含 Kronos AI 回测限定 <=95 自然日）
+      operationId: createBacktest
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BacktestCreateRequest'
+      responses:
+        '202':
+          description: 回测任务已启动
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BacktestRunApiResponse'
+        '400':
+          description: 参数不合法（如 AI 模式超 3 个月范围）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /backtests/{runId}:
+    get:
+      tags: [Backtest]
+      summary: 获取单次回测进度、6 大核心指标与策略净值 vs 沪深 300 曲线
+      operationId: getBacktestDetail
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200':
+          description: 回测详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BacktestRunApiResponse'
+
+  /backtests/{runId}/trades:
+    get:
+      tags: [Backtest]
+      summary: 分页查询回测逐笔模拟买卖记录
+      operationId: listBacktestTrades
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: { type: integer }
+        - name: pnlFilter
+          in: query
+          schema: { type: string, enum: [ALL, PROFIT, LOSS], default: ALL }
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: pageSize
+          in: query
+          schema: { type: integer, enum: [50, 200], default: 50 }
+      responses:
+        '200':
+          description: 回测明细分页
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BacktestTradePageApiResponse'
+
+  /backtests/{runId}/trades/export:
+    get:
+      tags: [Backtest]
+      summary: 导出回测逐笔明细为 Excel (.xlsx)
+      operationId: exportBacktestTrades
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: { type: integer }
+        - name: pnlFilter
+          in: query
+          schema: { type: string, enum: [ALL, PROFIT, LOSS], default: ALL }
+      responses:
+        '200':
+          description: Excel 文件流
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+
+  /settings:
+    get:
+      tags: [Settings]
+      summary: 获取系统配置中心全部参数（敏感密钥仅返回是否已配置及前4后4脱敏掩码）
+      operationId: getSettings
+      responses:
+        '200':
+          description: 系统配置
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SettingsApiResponse'
+    put:
+      tags: [Settings]
+      summary: 保存系统配置（含板块至少留1个、URL格式与NAS路径可写校验；密钥留空保留原密文）
+      operationId: updateSettings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SettingsUpdateRequest'
+      responses:
+        '200':
+          description: 保存成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SettingsApiResponse'
+        '400':
+          description: 字段校验失败（返回字段级错误列表）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /settings/reset-thresholds:
+    post:
+      tags: [Settings]
+      summary: 恢复大盘温度计与排雷阈值为推荐默认值（不清空密钥/本金/自选）
+      operationId: resetThresholdDefaults
+      responses:
+        '200':
+          description: 恢复成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SettingsApiResponse'
+
+  /settings/test-datasource:
+    post:
+      tags: [Settings]
+      summary: 立即体检同花顺主源与 AKShare/东财备源连通性
+      operationId: testDatasource
+      responses:
+        '200':
+          description: 体检结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DatasourceCheckApiResponse'
+
+  /settings/test-llm:
+    post:
+      tags: [Settings]
+      summary: 一键测试自建文字大模型连通性与响应耗时
+      operationId: testLlm
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TestLlmRequest'
+      responses:
+        '200':
+          description: 连通测试结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectivityTestApiResponse'
+
+  /settings/test-dingtalk:
+    post:
+      tags: [Settings]
+      summary: 一键发送带内网跳转链接的钉钉测试消息
+      operationId: testDingtalk
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TestDingtalkRequest'
+      responses:
+        '200':
+          description: 钉钉测试结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectivityTestApiResponse'
+
+  /settings/check-nas-path:
+    post:
+      tags: [Settings]
+      summary: 校验家用 NAS 备份目录在本机的存在性与可写权限
+      operationId: checkNasPath
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CheckNasPathRequest'
+      responses:
+        '200':
+          description: 目录校验结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectivityTestApiResponse'
+
+  /system/backups/trigger:
+    post:
+      tags: [System]
+      summary: 立即执行一次本地滚动备份及可选 NAS 冷备
+      operationId: triggerBackupNow
+      responses:
+        '200':
+          description: 备份执行结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupResultApiResponse'
+
+  /system/jobs:
+    get:
+      tags: [System]
+      summary: 获取最近 7 天定时任务与备份执行审计日志及主机健康状态
+      operationId: listSystemJobs
+      parameters:
+        - name: days
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 30, default: 7 }
+      responses:
+        '200':
+          description: 任务与运行健康
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SystemJobsApiResponse'
+
+components:
+  schemas:
+    # --- 通用信封与枚举 ---
+    ErrorFieldDetail:
+      type: object
+      required: [field, message]
+      properties:
+        field: { type: string }
+        message: { type: string }
+
+    ErrorResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code:
+          type: string
+          description: 业务错误码（VALIDATION_ERROR / T1_INSUFFICIENT / LOT_SIZE_INVALID / TASK_CONFLICT / NOT_FOUND / UPSTREAM_ERROR）
+        message: { type: string }
+        requestId: { type: string }
+        data:
+          type: object
+          nullable: true
+          properties:
+            fieldErrors:
+              type: array
+              items:
+                $ref: '#/components/schemas/ErrorFieldDetail'
+
+    EmptyOkResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { type: object, nullable: true }
+
+    BoardCode:
+      type: string
+      enum: [MAIN, CHINEXT, STAR, BSE]
+
+    TemperatureLevel:
+      type: string
+      enum: [GREEN, YELLOW, RED]
+
+    QuoteSourceState:
+      type: string
+      enum: [PRIMARY_THS, FALLBACK_AKSHARE, BOTH_DOWN]
+
+    CandidateSource:
+      type: string
+      enum: [SYSTEM, WATCHLIST, BOTH]
+
+    PatternType:
+      type: string
+      enum: [PULLBACK, BREAKOUT, WATCHING]
+
+    CandidateTier:
+      type: string
+      enum: [TOP_PICK, NEAR_MISS, WATCHLIST_ONLY, FILTERED_L3]
+
+    AlertLevel:
+      type: string
+      enum: [RED, ORANGE, GREEN, BLUE]
+
+    PushStatus:
+      type: string
+      enum: [DELIVERED, SUPPRESSED, MUTED, FAILED, SKIPPED_NO_WEBHOOK]
+
+    TradeSide:
+      type: string
+      enum: [BUY, SELL]
+
+    BacktestMode:
+      type: string
+      enum: [FAST_DISCIPLINE, FULL_KRONOS_AI]
+
+    BacktestStatus:
+      type: string
+      enum: [PENDING, RUNNING, SUCCESS, FAILED]
+
+    # --- System & Health ---
+    HealthDto:
+      type: object
+      required: [status, version, sqliteStatus, duckdbStatus, residentMemoryMb, kronosDevice, launchdAutoStart, latestDailySyncAt, quoteSourceState, llmStatus]
+      properties:
+        status: { type: string, enum: [UP, DEGRADED] }
+        version: { type: string }
+        sqliteStatus: { type: string, enum: [UP, DOWN] }
+        duckdbStatus: { type: string, enum: [UP, DOWN] }
+        residentMemoryMb: { type: number }
+        kronosDevice: { type: string, enum: [mps, cpu] }
+        launchdAutoStart: { type: boolean }
+        latestDailySyncAt: { type: string, nullable: true }
+        quoteSourceState: { $ref: '#/components/schemas/QuoteSourceState' }
+        llmStatus: { type: string, enum: [OK, DEGRADED_TEMPLATE, UNCONFIGURED] }
+
+    HealthApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/HealthDto' }
+
+    # --- Dashboard ---
+    TemperatureDto:
+      type: object
+      required: [tradeDate, snapshotPhase, level, levelLabel, suggestedPosMin, suggestedPosMax, shClose, shMa20, shChangePct, hs300Close, hs300Ma20, hs300ChangePct, upCount, downCount, upRatioPct, limitUpCount, limitDownCount, totalTurnover, turnoverVs5dPct, plainSummary]
+      properties:
+        tradeDate: { type: string, format: date }
+        snapshotPhase: { type: string, enum: [EOD, INTRADAY] }
+        level: { $ref: '#/components/schemas/TemperatureLevel' }
+        levelLabel: { type: string }
+        suggestedPosMin: { type: integer }
+        suggestedPosMax: { type: integer }
+        shClose: { type: string }
+        shMa20: { type: string }
+        shChangePct: { type: string }
+        hs300Close: { type: string }
+        hs300Ma20: { type: string }
+        hs300ChangePct: { type: string }
+        upCount: { type: integer }
+        downCount: { type: integer }
+        upRatioPct: { type: string }
+        limitUpCount: { type: integer }
+        limitDownCount: { type: integer }
+        totalTurnover: { type: string }
+        turnoverVs5dPct: { type: string }
+        plainSummary: { type: string }
+
+    SentinelStatusDto:
+      type: object
+      required: [marketPhase, isPaused, statusText, lastPollAt, nextSessionAt, quoteSourceState, quoteSourceLabel, llmStatus, portfolioCount, watchlistCount, mutedCodesToday]
+      properties:
+        marketPhase: { type: string, enum: [TRADING, CLOSED_NON_TRADING_DAY, CLOSED_OFF_HOURS] }
+        isPaused: { type: boolean }
+        statusText: { type: string }
+        lastPollAt: { type: string, nullable: true }
+        nextSessionAt: { type: string, nullable: true }
+        quoteSourceState: { $ref: '#/components/schemas/QuoteSourceState' }
+        quoteSourceLabel: { type: string }
+        llmStatus: { type: string, enum: [OK, DEGRADED_TEMPLATE, UNCONFIGURED] }
+        portfolioCount: { type: integer }
+        watchlistCount: { type: integer }
+        mutedCodesToday:
+          type: array
+          items: { type: string }
+
+    SentinelStatusApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/SentinelStatusDto' }
+
+    SentinelControlRequest:
+      type: object
+      required: [action]
+      properties:
+        action: { type: string, enum: [PAUSE, RESUME, POLL_NOW] }
+
+    PortfolioPositionDto:
+      type: object
+      required: [code, thscode, name, board, totalShares, sellableShares, frozenShares, avgCostInclFee, latestPrice, dayChangePct, marketValue, unrealizedPnl, unrealizedPnlPct, stopLossPrice, targetProfitPrice, trailingActivated, trailingEnabled, holdingTradingDays, nearStopLossWarning]
+      properties:
+        code: { type: string }
+        thscode: { type: string }
+        name: { type: string }
+        board: { $ref: '#/components/schemas/BoardCode' }
+        totalShares: { type: integer }
+        sellableShares: { type: integer }
+        frozenShares: { type: integer }
+        avgCostInclFee: { type: string }
+        latestPrice: { type: string, nullable: true }
+        dayChangePct: { type: string, nullable: true }
+        marketValue: { type: string }
+        unrealizedPnl: { type: string }
+        unrealizedPnlPct: { type: string }
+        stopLossPrice: { type: string }
+        targetProfitPrice: { type: string }
+        trailingActivated: { type: boolean }
+        trailingHighPrice: { type: string, nullable: true }
+        trailingStopPrice: { type: string, nullable: true }
+        trailingEnabled: { type: boolean }
+        holdingTradingDays: { type: integer }
+        nearStopLossWarning: { type: boolean }
+
+    PortfolioPositionApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/PortfolioPositionDto' }
+
+    CandidateDto:
+      type: object
+      required: [id, tradeDate, code, thscode, name, board, sectorName, source, patternType, tier, boardAllowed, latestClose, suggestedShares, suggestedAmount, capitalInsufficient, kronosStatus, summarySource, plainWhyFocus, plainRiskTips, plainTomorrowPlan, intradayWatchEnabled, removedFromToday]
+      properties:
+        id: { type: integer }
+        tradeDate: { type: string, format: date }
+        code: { type: string }
+        thscode: { type: string }
+        name: { type: string }
+        board: { $ref: '#/components/schemas/BoardCode' }
+        sectorName: { type: string }
+        source: { $ref: '#/components/schemas/CandidateSource' }
+        patternType: { $ref: '#/components/schemas/PatternType' }
+        tier: { $ref: '#/components/schemas/CandidateTier' }
+        boardAllowed: { type: boolean }
+        latestClose: { type: string }
+        buyLow: { type: string, nullable: true }
+        buyHigh: { type: string, nullable: true }
+        buyMid: { type: string, nullable: true }
+        stopLossPrice: { type: string, nullable: true }
+        stopLossPct: { type: string, nullable: true }
+        targetPrice: { type: string, nullable: true }
+        targetGainPct: { type: string, nullable: true }
+        rrRatio: { type: string, nullable: true }
+        suggestedShares: { type: integer }
+        suggestedAmount: { type: string }
+        capitalInsufficient: { type: boolean }
+        kronosStatus: { type: string, enum: [OK, UNAVAILABLE, SKIPPED] }
+        summarySource: { type: string, enum: [LLM, RULE_TEMPLATE] }
+        plainWhyFocus: { type: string }
+        plainRiskTips: { type: string }
+        plainTomorrowPlan: { type: string }
+        intradayWatchEnabled: { type: boolean }
+        removedFromToday: { type: boolean }
+
+    CandidateApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/CandidateDto' }
+
+    DashboardDto:
+      type: object
+      required: [temperature, sentinel, positions, topCandidates, nearMissCount, candidateEmptyReason]
+      properties:
+        temperature: { $ref: '#/components/schemas/TemperatureDto' }
+        sentinel: { $ref: '#/components/schemas/SentinelStatusDto' }
+        positions:
+          type: array
+          items: { $ref: '#/components/schemas/PortfolioPositionDto' }
+        topCandidates:
+          type: array
+          items: { $ref: '#/components/schemas/CandidateDto' }
+        nearMissCount: { type: integer }
+        candidateEmptyReason:
+          type: string
+          nullable: true
+          enum: [MARKET_RED, NO_QUALIFIED_STOCK, NOT_RUN_YET, null]
+
+    DashboardApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/DashboardDto' }
+
+    QuoteRefreshApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data:
+          type: object
+          required: [updatedCount, quoteSourceState, refreshedAt]
+          properties:
+            updatedCount: { type: integer }
+            quoteSourceState: { $ref: '#/components/schemas/QuoteSourceState' }
+            refreshedAt: { type: string }
+
+    # --- Screener / Watchlist / Stock Detail ---
+    TriggerFunnelRequest:
+      type: object
+      properties:
+        syncMarketData: { type: boolean, default: true }
+        tradeDate: { type: string, format: date, nullable: true }
+
+    FunnelRunDto:
+      type: object
+      required: [id, tradeDate, triggerType, status, temperatureLevel, activeBoards, n0Universe, n1AfterL1, n2AfterL2, n3AfterKronos, n4FinalTop, kronosDevice, llmDegraded, durationSec, startedAt]
+      properties:
+        id: { type: integer }
+        tradeDate: { type: string, format: date }
+        triggerType: { type: string, enum: [SCHEDULED, MANUAL, WAKE_CATCHUP] }
+        status: { type: string, enum: [RUNNING, SUCCESS, PARTIAL, FAILED] }
+        temperatureLevel: { $ref: '#/components/schemas/TemperatureLevel' }
+        activeBoards:
+          type: array
+          items: { $ref: '#/components/schemas/BoardCode' }
+        n0Universe: { type: integer }
+        n1AfterL1: { type: integer }
+        n2AfterL2: { type: integer }
+        n3AfterKronos: { type: integer }
+        n4FinalTop: { type: integer }
+        kronosDevice: { type: string }
+        llmDegraded: { type: boolean }
+        durationSec: { type: number }
+        errorMessage: { type: string, nullable: true }
+        startedAt: { type: string }
+        finishedAt: { type: string, nullable: true }
+
+    FunnelRunApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/FunnelRunDto' }
+
+    CandidatePageDto:
+      type: object
+      required: [items, total, page, pageSize, availableSectors]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/CandidateDto' }
+        total: { type: integer }
+        page: { type: integer }
+        pageSize: { type: integer }
+        availableSectors:
+          type: array
+          items: { type: string }
+
+    CandidatePageApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/CandidatePageDto' }
+
+    CandidateWatchToggleRequest:
+      type: object
+      properties:
+        intradayWatchEnabled: { type: boolean }
+        removedFromToday: { type: boolean }
+
+    L1CheckRuleItem:
+      type: object
+      required: [ruleKey, label, passed, detail]
+      properties:
+        ruleKey: { type: string }
+        label: { type: string }
+        passed: { type: boolean }
+        detail: { type: string }
+
+    L1CheckDetailDto:
+      type: object
+      required: [code, thscode, name, board, overallPassed, rules]
+      properties:
+        code: { type: string }
+        thscode: { type: string }
+        name: { type: string }
+        board: { $ref: '#/components/schemas/BoardCode' }
+        overallPassed: { type: boolean }
+        rules:
+          type: array
+          items: { $ref: '#/components/schemas/L1CheckRuleItem' }
+
+    L1CheckDetailApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/L1CheckDetailDto' }
+
+    StockSearchItemDto:
+      type: object
+      required: [code, thscode, name, board, boardAllowed]
+      properties:
+        code: { type: string }
+        thscode: { type: string }
+        name: { type: string }
+        board: { $ref: '#/components/schemas/BoardCode' }
+        boardAllowed: { type: boolean }
+        latestPrice: { type: string, nullable: true }
+
+    StockSearchApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/StockSearchItemDto' }
+
+    DailyBarDto:
+      type: object
+      required: [date, open, high, low, close, volume, turnover]
+      properties:
+        date: { type: string, format: date }
+        open: { type: number }
+        high: { type: number }
+        low: { type: number }
+        close: { type: number }
+        volume: { type: number }
+        turnover: { type: number }
+        ma5: { type: number, nullable: true }
+        ma10: { type: number, nullable: true }
+        ma20: { type: number, nullable: true }
+        ma60: { type: number, nullable: true }
+
+    KronosPointDto:
+      type: object
+      required: [date, medianClose, upperBand, lowerBand]
+      properties:
+        date: { type: string, format: date }
+        medianClose: { type: number }
+        upperBand: { type: number }
+        lowerBand: { type: number }
+
+    StockNewsItemDto:
+      type: object
+      required: [id, publishedAt, title, sentiment, plainInterpretation]
+      properties:
+        id: { type: string }
+        publishedAt: { type: string }
+        title: { type: string }
+        sentiment: { type: string, enum: [POSITIVE, NEUTRAL, NEGATIVE] }
+        plainInterpretation: { type: string }
+
+    StockDetailDto:
+      type: object
+      required: [code, thscode, name, board, boardAllowed, sectorName, latestPrice, dayChangePct, bars, kronosPoints, kronosStatus, l1Checks, valuationSummary, summarySource, plainWhyFocus, plainRiskTips, plainTomorrowPlan, newsList]
+      properties:
+        code: { type: string }
+        thscode: { type: string }
+        name: { type: string }
+        board: { $ref: '#/components/schemas/BoardCode' }
+        boardAllowed: { type: boolean }
+        sectorName: { type: string }
+        latestPrice: { type: string, nullable: true }
+        dayChangePct: { type: string, nullable: true }
+        buyLow: { type: string, nullable: true }
+        buyHigh: { type: string, nullable: true }
+        stopLossPrice: { type: string, nullable: true }
+        targetPrice: { type: string, nullable: true }
+        rrRatio: { type: string, nullable: true }
+        bars:
+          type: array
+          items: { $ref: '#/components/schemas/DailyBarDto' }
+        kronosPoints:
+          type: array
+          items: { $ref: '#/components/schemas/KronosPointDto' }
+        kronosStatus: { type: string, enum: [OK, UNAVAILABLE, SKIPPED] }
+        l1Checks:
+          type: array
+          items: { $ref: '#/components/schemas/L1CheckRuleItem' }
+        valuationSummary: { type: string }
+        summarySource: { type: string, enum: [LLM, RULE_TEMPLATE] }
+        plainWhyFocus: { type: string }
+        plainRiskTips: { type: string }
+        plainTomorrowPlan: { type: string }
+        newsList:
+          type: array
+          items: { $ref: '#/components/schemas/StockNewsItemDto' }
+
+    StockDetailApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/StockDetailDto' }
+
+    WatchlistItemDto:
+      type: object
+      required: [id, code, thscode, name, board, boardAllowed, intradayWatchEnabled, notes, createdAt]
+      properties:
+        id: { type: integer }
+        code: { type: string }
+        thscode: { type: string }
+        name: { type: string }
+        board: { $ref: '#/components/schemas/BoardCode' }
+        boardAllowed: { type: boolean }
+        latestPrice: { type: string, nullable: true }
+        customBuyLow: { type: string, nullable: true }
+        customBuyHigh: { type: string, nullable: true }
+        customStopLoss: { type: string, nullable: true }
+        customTargetPrice: { type: string, nullable: true }
+        latestRrRatio: { type: string, nullable: true }
+        intradayWatchEnabled: { type: boolean }
+        notes: { type: string }
+        createdAt: { type: string }
+
+    WatchlistItemApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/WatchlistItemDto' }
+
+    WatchlistPageDto:
+      type: object
+      required: [items, total, page, pageSize]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/WatchlistItemDto' }
+        total: { type: integer }
+        page: { type: integer }
+        pageSize: { type: integer }
+
+    WatchlistPageApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/WatchlistPageDto' }
+
+    WatchlistCreateRequest:
+      type: object
+      required: [code]
+      properties:
+        code: { type: string, pattern: '^[0-9]{6}$' }
+        customBuyLow: { type: string, nullable: true }
+        customBuyHigh: { type: string, nullable: true }
+        customStopLoss: { type: string, nullable: true }
+        customTargetPrice: { type: string, nullable: true }
+        intradayWatchEnabled: { type: boolean, default: true }
+        notes: { type: string, maxLength: 200, default: '' }
+
+    WatchlistUpdateRequest:
+      type: object
+      properties:
+        customBuyLow: { type: string, nullable: true }
+        customBuyHigh: { type: string, nullable: true }
+        customStopLoss: { type: string, nullable: true }
+        customTargetPrice: { type: string, nullable: true }
+        intradayWatchEnabled: { type: boolean }
+        notes: { type: string, maxLength: 200 }
+
+    # --- Alerts ---
+    AlertItemDto:
+      type: object
+      required: [id, tradeDate, triggeredAt, level, queueType, signalType, title, plainAdvice, markdownPayload, pushStatus, retryCount]
+      properties:
+        id: { type: integer }
+        tradeDate: { type: string, format: date }
+        triggeredAt: { type: string }
+        level: { $ref: '#/components/schemas/AlertLevel' }
+        queueType: { type: string, enum: [PORTFOLIO, WATCHLIST, MARKET, BRIEF, SYSTEM] }
+        code: { type: string, nullable: true }
+        name: { type: string, nullable: true }
+        signalType: { type: string }
+        triggerPrice: { type: string, nullable: true }
+        referencePrice: { type: string, nullable: true }
+        t1SellableShares: { type: integer, nullable: true }
+        t1FrozenShares: { type: integer, nullable: true }
+        title: { type: string }
+        plainAdvice: { type: string }
+        markdownPayload: { type: string }
+        pushStatus: { $ref: '#/components/schemas/PushStatus' }
+        retryCount: { type: integer }
+        errorDetail: { type: string, nullable: true }
+
+    AlertItemApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/AlertItemDto' }
+
+    AlertPageDto:
+      type: object
+      required: [items, total, page, pageSize]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/AlertItemDto' }
+        total: { type: integer }
+        page: { type: integer }
+        pageSize: { type: integer }
+
+    AlertPageApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/AlertPageDto' }
+
+    DailyMuteRequest:
+      type: object
+      required: [muted]
+      properties:
+        muted: { type: boolean }
+
+    # --- Portfolio ---
+    PortfolioOverviewDto:
+      type: object
+      required: [totalCapital, totalMarketValue, availableCash, totalUnrealizedPnl, totalUnrealizedPnlPct, totalRealizedNetPnl, positionRatioPct, suggestedPosMaxPct, overPositionWarning, positions]
+      properties:
+        totalCapital: { type: string }
+        totalMarketValue: { type: string }
+        availableCash: { type: string }
+        totalUnrealizedPnl: { type: string }
+        totalUnrealizedPnlPct: { type: string }
+        totalRealizedNetPnl: { type: string }
+        positionRatioPct: { type: string }
+        suggestedPosMaxPct: { type: integer }
+        overPositionWarning: { type: boolean }
+        positions:
+          type: array
+          items: { $ref: '#/components/schemas/PortfolioPositionDto' }
+
+    PortfolioOverviewApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/PortfolioOverviewDto' }
+
+    PortfolioTradeDto:
+      type: object
+      required: [id, code, thscode, name, board, side, tradeDate, price, shares, grossAmount, commission, transferFee, stampDuty, totalFee, note, createdAt]
+      properties:
+        id: { type: integer }
+        code: { type: string }
+        thscode: { type: string }
+        name: { type: string }
+        board: { $ref: '#/components/schemas/BoardCode' }
+        side: { $ref: '#/components/schemas/TradeSide' }
+        tradeDate: { type: string, format: date }
+        price: { type: string }
+        shares: { type: integer }
+        grossAmount: { type: string }
+        commission: { type: string }
+        transferFee: { type: string }
+        stampDuty: { type: string }
+        totalFee: { type: string }
+        realizedNetPnl: { type: string, nullable: true }
+        stopLossPrice: { type: string, nullable: true }
+        targetProfitPrice: { type: string, nullable: true }
+        note: { type: string }
+        createdAt: { type: string }
+
+    PortfolioTradePageDto:
+      type: object
+      required: [items, total, page, pageSize]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/PortfolioTradeDto' }
+        total: { type: integer }
+        page: { type: integer }
+        pageSize: { type: integer }
+
+    PortfolioTradePageApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/PortfolioTradePageDto' }
+
+    PortfolioTradeCreateRequest:
+      type: object
+      required: [side, code, tradeDate, price, shares]
+      properties:
+        side: { $ref: '#/components/schemas/TradeSide' }
+        code: { type: string, pattern: '^[0-9]{6}$' }
+        tradeDate: { type: string, format: date }
+        price: { type: string }
+        shares: { type: integer, minimum: 1 }
+        totalFeeOverride: { type: string, nullable: true }
+        stopLossPrice: { type: string, nullable: true }
+        targetProfitPrice: { type: string, nullable: true }
+        allowLowerStopLoss:
+          type: boolean
+          default: false
+          description: 加仓时默认禁止下调原铁律止损价，仅当用户显式确认时允许
+        note: { type: string, maxLength: 100, default: '' }
+
+    PortfolioTradeCreateApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data:
+          type: object
+          required: [trade, overview]
+          properties:
+            trade: { $ref: '#/components/schemas/PortfolioTradeDto' }
+            overview: { $ref: '#/components/schemas/PortfolioOverviewDto' }
+
+    PositionDisciplineUpdateRequest:
+      type: object
+      properties:
+        stopLossPrice: { type: string }
+        targetProfitPrice: { type: string }
+        trailingEnabled: { type: boolean }
+
+    FeePreviewRequest:
+      type: object
+      required: [side, price, shares]
+      properties:
+        side: { $ref: '#/components/schemas/TradeSide' }
+        price: { type: string }
+        shares: { type: integer, minimum: 1 }
+
+    FeePreviewApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data:
+          type: object
+          required: [grossAmount, commission, transferFee, stampDuty, totalFee]
+          properties:
+            grossAmount: { type: string }
+            commission: { type: string }
+            transferFee: { type: string }
+            stampDuty: { type: string }
+            totalFee: { type: string }
+
+    # --- Paper Trading ---
+    NavComparePointDto:
+      type: object
+      required: [date, paperReturnPct, realReturnPct]
+      properties:
+        date: { type: string, format: date }
+        paperReturnPct: { type: number }
+        realReturnPct: { type: number }
+        hs300ReturnPct: { type: number, nullable: true }
+
+    PaperPositionDto:
+      type: object
+      required: [code, thscode, name, totalShares, buyDate, avgCostInclFee, stopLossPrice, targetProfitPrice, trailingActivated, pendingLimitDownSell]
+      properties:
+        code: { type: string }
+        thscode: { type: string }
+        name: { type: string }
+        totalShares: { type: integer }
+        buyDate: { type: string, format: date }
+        avgCostInclFee: { type: string }
+        latestPrice: { type: string, nullable: true }
+        unrealizedPnlPct: { type: string, nullable: true }
+        stopLossPrice: { type: string }
+        targetProfitPrice: { type: string }
+        trailingActivated: { type: boolean }
+        trailingStopPrice: { type: string, nullable: true }
+        pendingLimitDownSell: { type: boolean }
+
+    PaperOverviewDto:
+      type: object
+      required: [initialCapital, cashBalance, totalAssets, totalReturnPct, totalClosedTrades, positions, navCurve]
+      properties:
+        initialCapital: { type: string }
+        cashBalance: { type: string }
+        totalAssets: { type: string }
+        totalReturnPct: { type: string }
+        winRatePct: { type: string, nullable: true }
+        profitLossRatio: { type: string, nullable: true }
+        maxDrawdownPct: { type: string, nullable: true }
+        totalClosedTrades: { type: integer }
+        positions:
+          type: array
+          items: { $ref: '#/components/schemas/PaperPositionDto' }
+        navCurve:
+          type: array
+          items: { $ref: '#/components/schemas/NavComparePointDto' }
+
+    PaperOverviewApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/PaperOverviewDto' }
+
+    PaperTradeDto:
+      type: object
+      required: [id, code, name, side, matchMode, triggerReason, tradeDate, price, shares, grossAmount, totalFee]
+      properties:
+        id: { type: integer }
+        code: { type: string }
+        name: { type: string }
+        side: { $ref: '#/components/schemas/TradeSide' }
+        matchMode: { type: string, enum: [INTRADAY_LIVE, EOD_BACKFILL, LIMIT_DOWN_NEXT_OPEN] }
+        triggerReason: { type: string }
+        tradeDate: { type: string, format: date }
+        price: { type: string }
+        shares: { type: integer }
+        grossAmount: { type: string }
+        totalFee: { type: string }
+        realizedNetPnl: { type: string, nullable: true }
+        returnPct: { type: string, nullable: true }
+
+    PaperTradePageDto:
+      type: object
+      required: [items, total, page, pageSize]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/PaperTradeDto' }
+        total: { type: integer }
+        page: { type: integer }
+        pageSize: { type: integer }
+
+    PaperTradePageApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/PaperTradePageDto' }
+
+    ConfirmActionRequest:
+      type: object
+      required: [confirmed]
+      properties:
+        confirmed: { type: boolean, enum: [true] }
+
+    # --- Backtest ---
+    BacktestCreateRequest:
+      type: object
+      required: [mode, startDate, endDate]
+      properties:
+        mode: { $ref: '#/components/schemas/BacktestMode' }
+        startDate: { type: string, format: date }
+        endDate: { type: string, format: date }
+        initialCapital: { type: string, default: '100000.00' }
+        boards:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/BoardCode' }
+        maxSinglePositionPct: { type: string, default: '30.00' }
+        stopLossPct: { type: string, default: '7.00' }
+        trailingActivatePct: { type: string, default: '8.00' }
+        trailingDrawdownPct: { type: string, default: '3.00' }
+        timeStopTradingDays: { type: integer, default: 10 }
+        enableTemperatureGate: { type: boolean, default: true }
+
+    BacktestCurvePointDto:
+      type: object
+      required: [date, strategyNav, drawdownPct]
+      properties:
+        date: { type: string, format: date }
+        strategyNav: { type: number }
+        hs300Nav: { type: number, nullable: true }
+        drawdownPct: { type: number }
+
+    BacktestRunDto:
+      type: object
+      required: [id, mode, status, progressPct, startDate, endDate, totalTrades, equityCurve, startedAt]
+      properties:
+        id: { type: integer }
+        mode: { $ref: '#/components/schemas/BacktestMode' }
+        status: { $ref: '#/components/schemas/BacktestStatus' }
+        progressPct: { type: integer, minimum: 0, maximum: 100 }
+        estimatedRemainSec: { type: integer, nullable: true }
+        startDate: { type: string, format: date }
+        endDate: { type: string, format: date }
+        totalReturnPct: { type: string, nullable: true }
+        annualReturnPct: { type: string, nullable: true }
+        winRatePct: { type: string, nullable: true }
+        profitLossRatio: { type: string, nullable: true }
+        maxDrawdownPct: { type: string, nullable: true }
+        totalTrades: { type: integer }
+        equityCurve:
+          type: array
+          items: { $ref: '#/components/schemas/BacktestCurvePointDto' }
+        errorMessage: { type: string, nullable: true }
+        startedAt: { type: string }
+        finishedAt: { type: string, nullable: true }
+
+    BacktestRunApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/BacktestRunDto' }
+
+    BacktestRunPageDto:
+      type: object
+      required: [items, total, page, pageSize]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/BacktestRunDto' }
+        total: { type: integer }
+        page: { type: integer }
+        pageSize: { type: integer }
+
+    BacktestRunPageApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/BacktestRunPageDto' }
+
+    BacktestTradeDto:
+      type: object
+      required: [id, code, name, buyDate, buyPrice, sellDate, sellPrice, shares, sellReason, totalFee, netPnl, returnPct]
+      properties:
+        id: { type: integer }
+        code: { type: string }
+        name: { type: string }
+        buyDate: { type: string, format: date }
+        buyPrice: { type: string }
+        sellDate: { type: string, format: date }
+        sellPrice: { type: string }
+        shares: { type: integer }
+        sellReason: { type: string }
+        totalFee: { type: string }
+        netPnl: { type: string }
+        returnPct: { type: string }
+
+    BacktestTradePageDto:
+      type: object
+      required: [items, total, page, pageSize]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/BacktestTradeDto' }
+        total: { type: integer }
+        page: { type: integer }
+        pageSize: { type: integer }
+
+    BacktestTradePageApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/BacktestTradePageDto' }
+
+    # --- Settings & Backup ---
+    SecretMaskedDto:
+      type: object
+      required: [configured, maskedPreview]
+      properties:
+        configured: { type: boolean }
+        maskedPreview: { type: string }
+
+    SettingsDto:
+      type: object
+      required: [totalCapital, maxSinglePositionPct, boardMainEnabled, boardChinextEnabled, boardStarEnabled, boardBseEnabled, defaultStopLossPct, minRrRatio, trailingActivatePct, trailingDrawdownPct, timeStopTradingDays, timeStopMinPnlPct, timeStopMaxPnlPct, commissionRate, minCommission, transferFeeRate, stampDutyRate, tempMaPeriod, tempRedDropPct, tempIntradayRedDropPct, tempRedLimitDownCount, tempRedUpRatioPct, tempGreenUpRatioPct, tempGreenTurnoverRatio, minAvgTurnover20d, minListingDays, portfolioPollIntervalSec, watchlistPollIntervalSec, kronosModelTier, kronosPredDays, thsApiKey, llmBaseUrl, llmApiKey, llmModelName, llmTimeoutSec, dingtalkWebhookUrl, dingtalkSecret, intranetBaseUrl, briefPremarketEnabled, briefPremarketTime, briefCloseEnabled, briefCloseTime, briefPlanEnabled, briefPlanTime, backupRetentionDays, nasBackupDir]
+      properties:
+        totalCapital: { type: string }
+        maxSinglePositionPct: { type: string }
+        boardMainEnabled: { type: boolean }
+        boardChinextEnabled: { type: boolean }
+        boardStarEnabled: { type: boolean }
+        boardBseEnabled: { type: boolean }
+        defaultStopLossPct: { type: string }
+        minRrRatio: { type: string }
+        trailingActivatePct: { type: string }
+        trailingDrawdownPct: { type: string }
+        timeStopTradingDays: { type: integer }
+        timeStopMinPnlPct: { type: string }
+        timeStopMaxPnlPct: { type: string }
+        commissionRate: { type: string }
+        minCommission: { type: string }
+        transferFeeRate: { type: string }
+        stampDutyRate: { type: string }
+        tempMaPeriod: { type: integer }
+        tempRedDropPct: { type: string }
+        tempIntradayRedDropPct: { type: string }
+        tempRedLimitDownCount: { type: integer }
+        tempRedUpRatioPct: { type: string }
+        tempGreenUpRatioPct: { type: string }
+        tempGreenTurnoverRatio: { type: string }
+        minAvgTurnover20d: { type: string }
+        minListingDays: { type: integer }
+        portfolioPollIntervalSec: { type: integer }
+        watchlistPollIntervalSec: { type: integer }
+        kronosModelTier: { type: string, enum: [mini, small, base] }
+        kronosPredDays: { type: integer }
+        thsApiKey: { $ref: '#/components/schemas/SecretMaskedDto' }
+        llmBaseUrl: { type: string }
+        llmApiKey: { $ref: '#/components/schemas/SecretMaskedDto' }
+        llmModelName: { type: string }
+        llmTimeoutSec: { type: integer }
+        dingtalkWebhookUrl: { type: string }
+        dingtalkSecret: { $ref: '#/components/schemas/SecretMaskedDto' }
+        intranetBaseUrl: { type: string }
+        briefPremarketEnabled: { type: boolean }
+        briefPremarketTime: { type: string }
+        briefCloseEnabled: { type: boolean }
+        briefCloseTime: { type: string }
+        briefPlanEnabled: { type: boolean }
+        briefPlanTime: { type: string }
+        backupRetentionDays: { type: integer }
+        nasBackupDir: { type: string }
+
+    SettingsUpdateRequest:
+      type: object
+      description: 仅提交需要更新的字段；密钥字段（thsApiKeyPlain / llmApiKeyPlain / dingtalkSecretPlain）留空或不传时保留已有密文，传 "__CLEAR__" 清空
+      properties:
+        totalCapital: { type: string }
+        maxSinglePositionPct: { type: string }
+        boardMainEnabled: { type: boolean }
+        boardChinextEnabled: { type: boolean }
+        boardStarEnabled: { type: boolean }
+        boardBseEnabled: { type: boolean }
+        defaultStopLossPct: { type: string }
+        minRrRatio: { type: string }
+        trailingActivatePct: { type: string }
+        trailingDrawdownPct: { type: string }
+        timeStopTradingDays: { type: integer, minimum: 5, maximum: 20 }
+        timeStopMinPnlPct: { type: string }
+        timeStopMaxPnlPct: { type: string }
+        commissionRate: { type: string }
+        minCommission: { type: string }
+        transferFeeRate: { type: string }
+        stampDutyRate: { type: string }
+        tempMaPeriod: { type: integer, minimum: 5, maximum: 60 }
+        tempRedDropPct: { type: string }
+        tempIntradayRedDropPct: { type: string }
+        tempRedLimitDownCount: { type: integer, minimum: 5, maximum: 500 }
+        tempRedUpRatioPct: { type: string }
+        tempGreenUpRatioPct: { type: string }
+        tempGreenTurnoverRatio: { type: string }
+        minAvgTurnover20d: { type: string }
+        minListingDays: { type: integer, minimum: 30, maximum: 1000 }
+        portfolioPollIntervalSec: { type: integer, minimum: 30, maximum: 60 }
+        watchlistPollIntervalSec: { type: integer, minimum: 60, maximum: 180 }
+        kronosModelTier: { type: string, enum: [mini, small, base] }
+        kronosPredDays: { type: integer, minimum: 5, maximum: 10 }
+        thsApiKeyPlain: { type: string, nullable: true }
+        llmBaseUrl: { type: string }
+        llmApiKeyPlain: { type: string, nullable: true }
+        llmModelName: { type: string, maxLength: 80 }
+        llmTimeoutSec: { type: integer, minimum: 5, maximum: 60 }
+        dingtalkWebhookUrl: { type: string }
+        dingtalkSecretPlain: { type: string, nullable: true }
+        intranetBaseUrl: { type: string }
+        briefPremarketEnabled: { type: boolean }
+        briefPremarketTime: { type: string }
+        briefCloseEnabled: { type: boolean }
+        briefCloseTime: { type: string }
+        briefPlanEnabled: { type: boolean }
+        briefPlanTime: { type: string }
+        backupRetentionDays: { type: integer, minimum: 7, maximum: 90 }
+        nasBackupDir: { type: string }
+
+    SettingsApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/SettingsDto' }
+
+    TestLlmRequest:
+      type: object
+      properties:
+        llmBaseUrl: { type: string }
+        llmApiKeyPlain: { type: string, nullable: true }
+        llmModelName: { type: string }
+        llmTimeoutSec: { type: integer }
+
+    TestDingtalkRequest:
+      type: object
+      properties:
+        dingtalkWebhookUrl: { type: string }
+        dingtalkSecretPlain: { type: string, nullable: true }
+        intranetBaseUrl: { type: string }
+
+    CheckNasPathRequest:
+      type: object
+      required: [nasBackupDir]
+      properties:
+        nasBackupDir: { type: string }
+
+    ConnectivityTestDto:
+      type: object
+      required: [ok, latencyMs, message]
+      properties:
+        ok: { type: boolean }
+        latencyMs: { type: integer }
+        message: { type: string }
+
+    ConnectivityTestApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/ConnectivityTestDto' }
+
+    DatasourceCheckApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data:
+          type: object
+          required: [thsOk, thsMessage, akshareOk, akshareMessage, latestDailySyncAt]
+          properties:
+            thsOk: { type: boolean }
+            thsMessage: { type: string }
+            akshareOk: { type: boolean }
+            akshareMessage: { type: string }
+            latestDailySyncAt: { type: string, nullable: true }
+
+    BackupResultDto:
+      type: object
+      required: [localOk, localPath, nasStatus, executedAt]
+      properties:
+        localOk: { type: boolean }
+        localPath: { type: string }
+        nasStatus: { type: string, enum: [SUCCESS, FAILED, UNCONFIGURED] }
+        nasMessage: { type: string, nullable: true }
+        executedAt: { type: string }
+
+    BackupResultApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/BackupResultDto' }
+
+    SystemJobLogDto:
+      type: object
+      required: [id, jobName, status, durationMs, summary, createdAt]
+      properties:
+        id: { type: integer }
+        jobName: { type: string }
+        tradeDate: { type: string, nullable: true }
+        status: { type: string, enum: [SUCCESS, WARN, FAILED] }
+        durationMs: { type: integer }
+        summary: { type: string }
+        localPath: { type: string, nullable: true }
+        nasStatus: { type: string, nullable: true }
+        createdAt: { type: string }
+
+    SystemJobsApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data:
+          type: object
+          required: [health, jobs]
+          properties:
+            health: { $ref: '#/components/schemas/HealthDto' }
+            jobs:
+              type: array
+              items: { $ref: '#/components/schemas/SystemJobLogDto' }

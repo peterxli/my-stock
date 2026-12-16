@@ -1,0 +1,45 @@
+# macOS / IDE
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Read-only external vendor repos (pinned in vendor.lock.json, resolved via MY_STOCK_VENDOR_ROOT)
+/Kronos/
+/Financial-API/
+
+# Secrets & local env (NEVER commit)
+.env
+.env.*
+!.env.example
+.secrets/
+*.key
+*.pem
+
+# Runtime data, databases, parquet caches, backups, logs
+/data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.duckdb
+*.duckdb.wal
+*.parquet
+
+# Python / uv
+backend/.venv/
+.venv/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+htmlcov/
+.coverage
+
+# Frontend / Node
+frontend/node_modules/
+frontend/dist/
+frontend/coverage/
+*.tsbuildinfo
+npm-debug.log*

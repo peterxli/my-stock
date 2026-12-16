@@ -1,0 +1,213 @@
+deliveryOrder: DO-2026-0005
+project: my_stock
+title: 个人 A 股智能盯盘与波段决策平台 V1.0
+prdSource: docs/PRD.md
+prdVersion: V1.2
+riskLevel: R1
+autonomyLevel: L3
+runtimeHost:
+  os: macOS (Apple M4 Mac mini, 10C CPU + MPS GPU, 16GB Unified Memory)
+  python: "3.12 (uv isolated venv, native macOS for MPS)"
+  node: "25.9.0 (frontend build only)"
+  networkPolicy: "LAN & WireGuard intranet only (default 0.0.0.0:8686), zero public exposure"
+  vendorIsolation: "Root .gitignore ignores Kronos/ & Financial-API/ + vendor.lock.json + MY_STOCK_VENDOR_ROOT read-only"
+  defaultKronosModel: "Kronos-small (configurable mini/small/base in Settings)"
+  frontendStack: "Vue 3 + TypeScript + Vite 6 + Pinia + Naive UI + Tailwind CSS + ECharts 5 (Light-first financial workbench with dark toggle, strict A-share red-up/green-down)"
+
+businessGoals:
+  - 每日盘后基于同花顺 + DuckDB + M4 MPS Kronos + 自建大模型自动执行四层漏斗波段选股并输出白话交易计划
+  - 交易日盘中全程同花顺优先、AKShare/东财热备无缝切换，30-60s 巡检实盘持仓、1-3m 巡检观察池并按防骚扰机制推钉钉
+  - 实盘 5 秒一键记账严格落位 T+1 FIFO、100 股整手、加仓止损只上不下、除权除息开盘前自动折算与真实税费核算
+  - 10 万系统自动模拟验钞仓（盘中实时优先 + 盘后校准兜底 + 涨跌停顺延）与双模式历史回测器（快速纪律 / 含 Kronos AI）
+  - 密钥本机 Fernet 加密脱敏存储、每日 17:00 本地滚动备份与家用 NAS 冷备、macOS launchd 开机自启与唤醒补偿
+
+nonFunctionalSLOs:
+  firstScreenLoadSecMax: 2.0
+  intradayPortfolioCycleSecMax: 10.0
+  eodFunnelTotalMinutesMax: 5.0
+  daemonResidentMemoryMbMax: 300
+  kronosPeakMemoryGbMax: 1.5
+  secretLeakageAllowed: 0
+  publicPortExposureAllowed: 0
+
+coreInvariants:
+  marketTemperature:
+    priority: [RED, GREEN, YELLOW]
+    redConditionsAny:
+      - "sh_close < sh_ma20 AND hs300_close < hs300_ma20 AND (sh_chg <= -1.5% OR hs300_chg <= -1.5%)"
+      - "limit_down_count >= 30"
+      - "up_ratio_pct < 25%"
+      - "intraday_override: limit_down_count >= 30 OR sh_chg <= -2.0% OR hs300_chg <= -2.0%"
+    greenConditionsAll:
+      - "NOT RED"
+      - "sh_close >= sh_ma20 AND hs300_close >= hs300_ma20"
+      - "up_ratio_pct >= 50%"
+      - "turnover_vs_5d_pct >= 85%"
+    yellowFallback: "All other non-RED, non-GREEN cases"
+    suggestedPositionPct:
+      GREEN: [70, 100]
+      YELLOW: [0, 50]
+      RED: [0, 20]
+
+  orderSizing:
+    formula:
+      singleTargetAmount: "min(totalCapital * maxSinglePositionPct / 100, availableCash)"
+      suggestedShares: "floor(singleTargetAmount / planBuyMid / 100) * 100"
+      suggestedAmount: "suggestedShares * planBuyMid"
+    lotSizeRule: "BUY shares > 0 AND shares % 100 == 0; SELL odd-lot only allowed when selling entire remaining position with 0 frozen"
+
+  rewardRiskRatio:
+    formula: "(targetPrice - planBuyMid) / (planBuyMid - stopLossPrice)"
+    precision: 2
+    minAdmissionThreshold: 2.00
+    invalidWhen: "planBuyMid <= stopLossPrice OR targetPrice <= planBuyMid"
+    noRelaxationPolicy: "宁缺毋滥：0 只达标时 Top 候选为空，不放宽门槛凑数，仅在选股页折叠区展示 NEAR_MISS 观察股且不推买点"
+
+  ashareFees:
+    buyTotalFee: "max(gross * commissionRate, minCommission) + gross * transferFeeRate"
+    sellTotalFee: "max(gross * commissionRate, minCommission) + gross * stampDutyRate + gross * transferFeeRate"
+    defaults:
+      commissionRate: "0.00025"
+      minCommission: "5.00"
+      transferFeeRate: "0.00001"
+      stampDutyRate: "0.0005"
+
+  tPlusOneFifo:
+    sellableShares: "SUM(lot.remaining_shares WHERE lot.buy_date < today)"
+    frozenShares: "SUM(lot.remaining_shares WHERE lot.buy_date == today)"
+    sellDeductionOrder: "buy_date ASC, lot.id ASC"
+
+  addPositionStopLossPolicy:
+    rule: "默认只上不下：下跌补仓时原铁律止损价默认不变；仅当请求显式 allowLowerStopLoss=true 才允许下调"
+
+  exDividendAutoAdjust:
+    sharesFormula: "round(oldShares * (1 + bonusPerShare))"
+    priceFormula: "round((oldPrice - dividendPerShare) / (1 + bonusPerShare), 2)"
+    idempotencyKey: "(accountType, code, exDate)"
+
+  trailingStopProfit:
+    activateCondition: "latestPrice >= avgCostInclFee * (1 + trailingActivatePct / 100)"
+    triggerCondition: "trailingActivated AND latestPrice <= max(trailingHighPrice * (1 - trailingDrawdownPct / 100), stopLossPrice)"
+    stickyActivation: true
+
+  timeStopLoss:
+    condition: "holdingTradingDays >= timeStopTradingDays AND timeStopMinPnlPct <= unrealizedPnlPct <= timeStopMaxPnlPct"
+
+  alertDedup:
+    dedupKey: "{tradeDate}:{codeOrSYS}:{signalType}"
+    maxDeliverPerKeyPerDay: 1
+    singleStockMuteResetsNextTradingDay: true
+
+  dualQuoteFailover:
+    primary: THS
+    fallback: AKSHARE_EM
+    switchAfterConsecutiveFailures: 2
+    probePrimaryRecoveryIntervalMinutes: 10
+    bothDownPauseSignals: true
+    bothDownOpsAlertAfterMinutes: 5
+
+acceptanceCriteria:
+  - id: AC-01
+    prdRef: C.3.1-1
+    title: 板块权限过滤与第1层硬性排雷
+    given: 系统默认仅开启沪深主板(60/00)，测试数据集含主板、300创业板、688科创板、北交所、ST、成交额<1.5亿与上市<180天次新股
+    when: 执行盘后四层漏斗第1层筛选
+    then: 输出池 0 只出现 300/688/北交所/ST/低流动性/次新股；开启创业板后重跑，合标 300 股票正常进入筛选池
+
+  - id: AC-02
+    prdRef: C.3.1-2
+    title: 大盘红灯总闸门与暂停买点推送
+    given: 上证与沪深300均跌破20日均线且跌停家数=35家
+    when: 执行市场温度计判定与盘后选股
+    then: 温度计输出 RED（防守期），建议总仓位 0%~20%，跳过新买点推荐并暂停盘中低吸推送，保留已有持仓盯盘
+
+  - id: AC-03
+    prdRef: C.3.1-3
+    title: 100股整数手与单票仓位算例
+    given: totalCapital=200000.00, maxSinglePositionPct=30.00, availableCash=200000.00, planBuyMid=14.80
+    when: 计算候选股建议买入股数与预计金额
+    then: suggestedShares=4000, suggestedAmount=59200.00（非 4054 股）
+
+  - id: AC-04
+    prdRef: C.3.1-4
+    title: 预期盈亏比精确算例与宁缺毋滥过滤
+    given: 候选A(buyMid=10.00, stopLoss=9.30, target=11.60) 与 候选B(buyMid=10.00, stopLoss=9.30, target=11.20), minRrRatio=2.00
+    when: 执行第3层盈亏比准入过滤
+    then: 候选A rrRatio=2.29 保留，候选B rrRatio=1.71 自动剔除；若全市场无 >=2.0 标的则返回空 Top 列表并提示观望
+
+  - id: AC-05
+    prdRef: C.3.1-5
+    title: 自选股合并预测与大模型超时降级
+    given: 添加1只主板自选股并配置错误的大模型 Base URL
+    when: 触发盘后选股
+    then: 自选股完成 Kronos 预测输出通道带，大模型失败后自动降级 RULE_TEMPLATE 生成三句白话，整轮选股不中断
+
+  - id: AC-06
+    prdRef: C.3.2-1
+    title: 盘中双源热备自动切换与探活回切
+    given: 盘中巡检运行于 PRIMARY_THS
+    when: 模拟同花顺实时快照连续 2 次失败
+    then: 自动切换至 FALLBACK_AKSHARE 继续更新持仓价，健康灯变黄，10 分钟后主源恢复自动切回；双源全断暂停信号
+
+  - id: AC-07
+    prdRef: C.3.2-2
+    title: 铁律止损触发与 T+1 可卖拆分推送
+    given: 实盘昨日买 2000 股、今日加仓 1000 股，铁律止损价 9.50 元
+    when: 盘中实时价跌至 9.45 元
+    then: 1 分钟内生成 RED 止损卡片，明确包含「今日可卖 2000 股，另有 1000 股受 T+1 限制明日开盘处置」
+
+  - id: AC-08
+    prdRef: C.3.2-3
+    title: 移动止盈激活与高点回撤算例
+    given: 实盘持仓含税成本 10.00 元，激活阈值 +8%，回撤 3%
+    when: 盘中先涨至 11.50 元后回落至 11.15 元（< 11.50 * 0.97 = 11.155）
+    then: 激活移动止盈并触发 ORANGE 移动止盈告警推送
+
+  - id: AC-09
+    prdRef: C.3.2-4
+    title: 防骚扰去重与单票今日静默
+    given: 同一交易日同一持仓 10 分钟内两次触发铁律止损
+    when: 哨兵连续两轮判定跌破止损线
+    then: 钉钉仅送达 1 次，第 2 次记为 SUPPRESSED；对某股开启今日静默后当日推送记为 MUTED，次一交易日自动恢复
+
+  - id: AC-10
+    prdRef: C.3.3-1
+    title: A股真实佣金/过户费/印花税净盈亏算例
+    given: 佣金万2.5最低5元、过户费万0.1、卖出印花税千0.5；昨日买入 1000 股×10.00 元，今日卖出 1000 股×11.00 元
+    when: 登记买卖交割单
+    then: 买入费=5.10 元、卖出费=10.61 元、真实净盈利=984.29 元
+
+  - id: AC-11
+    prdRef: C.3.3-2
+    title: T+1 卖出硬拦截与加仓止损只上不下
+    given: 昨日买 2000 股 + 今日加仓 1000 股（原止损 9.50 元）
+    when: 尝试卖出 2500 股；或下跌补仓未勾选 allowLowerStopLoss 尝试把止损改为 8.80 元
+    then: 卖出 2500 股被 400 拦截并提示可卖 2000 股（卖出 2000 股成功）；加仓默认保持止损 9.50 元不被下调
+
+  - id: AC-12
+    prdRef: Appendix-D-3
+    title: 持仓除权除息开盘前自动等比折算
+    given: 持仓 1000 股、含税成本 20.00 元、止损 18.60 元、止盈 23.00 元；今日发生 10 派 2.00 元送 10 股（D=0.20, S=1.0）
+    when: 08:50 执行除权除息折算任务
+    then: 折算后 2000 股、成本 9.90 元、止损 9.20 元、止盈 11.40 元，写入 corporate_action_adjustments 且推钉钉告知，同日重跑幂等不重复折算
+
+  - id: AC-13
+    prdRef: C.3.3-3
+    title: 10万模拟仓实时优先+盘后校准+T+1与跌停顺延
+    given: 10 万模拟仓初始 100000 元，绿灯行情
+    when: 候选股盘中首次触及低吸区间（未涨停）自动买入；次日触及止损若未跌停则平仓，若跌停则挂起次日开板成交
+    then: 建仓严格 100 股整手扣费，当日不触发卖出，平仓结算并更新收益曲线；重置模拟仓不影响实盘账本
+
+  - id: AC-14
+    prdRef: C.3.3-4
+    title: 双模式历史回测与明细 Excel 导出
+    given: DuckDB 具备至少 1 年历史日 K 与沪深 300 基准数据
+    when: 分别运行 1 年 FAST_DISCIPLINE 回测与 1 个月 FULL_KRONOS_AI 回测（并校验 AI 模式超 95 天被 400 拒绝）
+    then: 返回完整 6 大指标、策略 vs 沪深 300 净值曲线与逐笔明细，Excel 导出与页面一致
+
+  - id: AC-15
+    prdRef: C.3.3-5
+    title: 配置持久化、密钥脱敏、本地滚动备份与 NAS 断连降级
+    given: 配置资金、板块开关、API Key、钉钉 Secret 与 NAS 备份目录
+    when: 重启服务、执行备份并模拟断开 NAS 目录再次备份
+    then: 全部配置持久化且前端仅见前4后4掩码；本地与正常 NAS 均生成有效可恢复备份；NAS 断开时本地备份照常成功且产生 1 条 NAS 运维告警

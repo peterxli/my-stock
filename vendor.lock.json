@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "description": "Pinned read-only external open-source vendor checkouts ignored by top-level git (ADR-001).",
+  "vendors": {
+    "Kronos": {
+      "remote": "https://github.com/shiyu-coder/Kronos",
+      "commit": "67b630e67f6a18c9e9be918d9b4337c960db1e9a",
+      "readonly": true,
+      "purpose": "Local K-line foundation model (Chronos/KronosTokenizer + KronosPredictor) executed in isolated MPS/CPU subprocess."
+    },
+    "Financial-API": {
+      "remote": "https://github.com/Hithink-Tech-Org/Financial-API.git",
+      "commit": "7ca5f59299262c8911091d9e9e1f7aa713b96baa",
+      "readonly": true,
+      "purpose": "Official Hithink (THS) Financial Data REST API, Market Dumps Parquet sync, and marketdb DuckDB tooling."
+    }
+  }
+}
