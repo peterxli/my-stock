@@ -1,0 +1,453 @@
+import json
+import logging
+import os
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from contextlib import asynccontextmanager
+from datetime import date
+from pathlib import Path
+
+import psutil
+import yaml
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+from jsonschema import Draft202012Validator, FormatChecker
+from starlette.concurrency import run_in_threadpool
+
+from . import config, funnel, ledger, sentinel, views
+from .adapters import ths
+from .db import (
+    DOC,
+    ROOT,
+    TZ,
+    Error,
+    db,
+    dto,
+    dumps,
+    init,
+    insert,
+    market,
+    one,
+    require,
+    rows,
+    settings,
+    snake,
+    stamp,
+    today,
+    update,
+)
+
+for name in ("httpx", "httpcore"):
+    logging.getLogger(name).disabled = True
+    logging.getLogger(name).propagate = False
+contract = yaml.safe_load((DOC / "openapi.yaml").read_text())
+schemas = contract["components"]["schemas"]
+device = "cpu"
+
+
+def probe():
+    global device
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import torch;print(torch.backends.mps.is_available())",
+            ],
+            capture_output=True,
+            timeout=25,
+        )
+        device = "mps" if result.stdout.strip() == b"True" else "cpu"
+    except Exception:
+        device = "cpu"
+
+
+@asynccontextmanager
+async def lifespan(app):
+    init()
+    with db(True) as c:
+        c.execute(
+            "update funnel_runs set status='FAILED',error_message='服务重启' where status='RUNNING'"
+        )
+    scheduler = AsyncIOScheduler(timezone=TZ)
+    if os.getenv("MY_STOCK_SCHEDULER", "1") != "0":
+        scheduler.add_job(
+            sentinel.poll, "interval", seconds=5, coalesce=True, misfire_grace_time=None
+        )
+        scheduler.add_job(
+            sentinel.tick,
+            "interval",
+            seconds=20,
+            coalesce=True,
+            misfire_grace_time=None,
+        )
+        scheduler.start()
+    threading.Thread(target=probe, daemon=True).start()
+    try:
+        yield
+    finally:
+        if scheduler.running:
+            scheduler.shutdown(wait=True)
+
+
+app = FastAPI(lifespan=lifespan)
+app.openapi = lambda: contract
+
+
+def sync_at(c):
+    return one(
+        c,
+        "select created_at from system_job_logs where job_name='job_eod_sync' and status='SUCCESS' order by id desc",
+    ).get("created_at")
+
+
+def health():
+    sql = duck = "DOWN"
+    llm = "UNCONFIGURED"
+    latest = None
+    try:
+        with db() as c:
+            llm = sentinel.llm_status(settings(c))
+            latest = sync_at(c)
+            sql = "UP"
+    except Exception:
+        pass
+    try:
+        with market() as m:
+            m.execute("select 1 from dim_stocks limit 1")
+            duck = "UP"
+    except Exception:
+        pass
+    return dict(
+        status="UP"
+        if sql == duck == "UP" and sentinel.router.state == "PRIMARY_THS"
+        else "DEGRADED",
+        version="1.0.1",
+        sqliteStatus=sql,
+        duckdbStatus=duck,
+        residentMemoryMb=round(psutil.Process().memory_info().rss / 1048576, 2),
+        kronosDevice=device,
+        launchdAutoStart=any(
+            (Path.home() / "Library/LaunchAgents").glob("*my_stock*.plist")
+        ),
+        latestDailySyncAt=latest,
+        quoteSourceState=sentinel.router.state,
+        llmStatus=llm,
+    )
+
+
+def connectivity(c, op, r):
+    start = time.monotonic()
+    s = settings(c) | r
+    config.urls(s)
+    if op == "testDatasource":
+
+        def test(f):
+            try:
+                return bool(f(["600519.SH"]))
+            except Exception:
+                return False
+
+        a, b = test(ths.snapshot), test(ths.eastmoney)
+        return dict(
+            thsOk=a,
+            akshareOk=b,
+            thsMessage="正常" if a else "同花顺不可用",
+            akshareMessage="正常" if b else "东财不可用",
+            latestDailySyncAt=sync_at(c),
+        )
+    try:
+        if op == "testLlm":
+            ok = bool(config.llm(s, "请回复正常"))
+        elif op == "testDingtalk":
+            ok = config.ding(
+                s, "连通测试", "测试消息 [查看工作台](" + s["intranet_base_url"] + ")"
+            )
+        else:
+            ok = config.writable(s["nas_backup_dir"])
+    except Exception:
+        ok = False
+    return dict(
+        ok=ok,
+        latencyMs=int((time.monotonic() - start) * 1000),
+        message="连接成功"
+        if ok
+        else "连接失败，请检查配置" + ("，将降级为规则模板" if op == "testLlm" else ""),
+    )
+
+
+def dispatch(op, q, r, method):
+    if op == "getHealth":
+        return health()
+    if op == "triggerFunnelRun":
+        run = funnel.begin(r)
+        threading.Thread(
+            target=funnel.execute,
+            args=(run, r.get("sync_market_data", True)),
+            daemon=True,
+        ).start()
+        return run
+    if op == "refreshQuotesNow":
+        return dict(
+            updatedCount=sentinel.poll(True),
+            quoteSourceState=sentinel.router.state,
+            refreshedAt=stamp(),
+        )
+    if op == "controlSentinel":
+        if r["action"] == "POLL_NOW":
+            sentinel.poll(True)
+        else:
+            sentinel.paused = r["action"] == "PAUSE"
+    if op == "resendAlert":
+        return sentinel.deliver(q["alertId"])
+    code = q.get("code")
+    with db(method != "get" and not op.startswith(("test", "check", "control"))) as c:
+        if op == "getSettings":
+            return config.public(c)
+        if op == "updateSettings":
+            return config.save(c, r)
+        if op == "resetThresholdDefaults":
+            return config.reset(c)
+        if op.startswith(("test", "check")):
+            return connectivity(c, op, r)
+        if op == "listSystemJobs":
+            return dict(
+                health=health(),
+                jobs=[
+                    dto(a)
+                    for a in rows(
+                        c,
+                        "select * from system_job_logs where julianday(created_at)>=julianday('now')-? order by id desc",
+                        q["days"],
+                    )
+                ],
+            )
+        if op == "getDashboard":
+            return views.dashboard(c)
+        if op == "getLatestFunnelRun":
+            return funnel.latest(c)
+        if op == "toggleCandidateWatch":
+            update(c, "funnel_candidates", r, "id=?", q["candidateId"])
+            return dto(
+                require(
+                    one(
+                        c,
+                        "select * from funnel_candidates where id=?",
+                        q["candidateId"],
+                    )
+                )
+            )
+        if op == "getStockL1Check":
+            return funnel.assess(c, code, q.get("runId"))
+        if op == "searchStocks":
+            return views.search(c, q["q"], q["limit"])
+        if op == "getStockDetail":
+            return views.detail(c, code, q["bars"])
+        if op in ("addWatchlistItem", "updateWatchlistItem"):
+            return views.save_watch(c, r, code)
+        if op == "deleteWatchlistItem":
+            c.execute("delete from watchlist_items where code=?", (code,))
+            return {}
+        if op in ("getSentinelStatus", "controlSentinel"):
+            return sentinel.status(c)
+        if op == "setDailyMute":
+            c.execute(
+                "insert or ignore into alert_daily_mutes(trade_date,code) values (?,?)"
+                if r["muted"]
+                else "delete from alert_daily_mutes where trade_date=? and code=?",
+                (today(), code),
+            )
+            return {}
+        if op == "getPortfolioOverview":
+            return ledger.overview(c)
+        if op == "previewTradeFee":
+            return dto(ledger.fees(settings(c), r))
+        if op == "createPortfolioTrade":
+            return ledger.create(c, r)
+        if op == "deletePortfolioTrade":
+            return ledger.delete(c, q["tradeId"])
+        if op == "updatePositionDiscipline":
+            return ledger.discipline(c, code, r)
+        if op.startswith("list"):
+            return views.page(c, op[4:], q)
+        if op.startswith("export"):
+            return views.page(c, op[6:], q, True)
+        if op in ("getPaperOverview", "resetPaperAccount"):
+            if op == "resetPaperAccount":
+                c.execute("delete from paper_positions")
+                c.execute("delete from paper_trades")
+                c.execute(
+                    "update paper_account set cash_balance=initial_capital,reset_count=reset_count+1,started_at=?",
+                    (stamp(),),
+                )
+            p = one(c, "select * from paper_account")
+            return dict(
+                initialCapital=p["initial_capital"],
+                cashBalance=p["cash_balance"],
+                totalAssets=p["cash_balance"],
+                totalReturnPct="0.00",
+                totalClosedTrades=0,
+                positions=[],
+                navCurve=[],
+            )
+        if op in ("createBacktest", "getBacktestDetail"):
+            if op == "createBacktest":
+                days = (
+                    date.fromisoformat(r["end_date"])
+                    - date.fromisoformat(r["start_date"])
+                ).days + 1
+                if days < 1 or r["mode"] == "FULL_KRONOS_AI" and days > 95:
+                    raise Error("endDate", "日期范围无效，AI 模式最多 95 天")
+                q["runId"] = insert(
+                    c,
+                    "backtest_runs",
+                    dict(
+                        mode=r["mode"],
+                        start_date=r["start_date"],
+                        end_date=r["end_date"],
+                        started_at=stamp(),
+                        status="FAILED",
+                        params_json=dumps(r),
+                        error_message="第二阶段开放回测引擎",
+                    ),
+                )
+            return dto(
+                require(one(c, "select * from backtest_runs where id=?", q["runId"]))
+            ) | dict(equityCurve=[])
+        if op == "triggerBackupNow":
+            return dict(
+                localOk=False,
+                localPath="",
+                nasStatus="UNCONFIGURED"
+                if not settings(c)["nas_backup_dir"]
+                else "FAILED",
+                nasMessage="第二阶段开放备份",
+                executedAt=stamp(),
+            )
+        raise RuntimeError
+
+
+def validate(schema, v, key):
+    if "$ref" in schema:
+        schema = schemas[schema["$ref"].split("/")[-1]]
+    if v is None and schema.get("nullable"):
+        return
+    if schema.get("type") == "object" and isinstance(v, dict):
+        for field in schema.get("required", []):
+            if field not in v:
+                raise Error(field, "必填项")
+        for field, value in v.items():
+            if field not in schema["properties"]:
+                raise Error("body", "存在未定义字段")
+            validate(schema["properties"][field], value, field)
+    elif (
+        not Draft202012Validator(
+            schema | {"components": contract["components"]},
+            format_checker=FormatChecker(),
+        ).is_valid(v)
+        or schema.get("type") == "integer"
+        and type(v) is not int
+    ):
+        raise Error(key, "字段类型、格式或取值范围错误")
+
+
+def route(method, definition):
+    op = definition["operationId"]
+    status = int(next(iter(definition["responses"])))
+
+    async def handler(request: Request):
+        rid = uuid.uuid4().hex
+        try:
+            raw = dict(request.query_params) | request.path_params
+            q = {}
+            for p in definition.get("parameters", []):
+                key, spec = p["name"], p["schema"]
+                value = raw.get(key, spec.get("default"))
+                if value is None and not p.get("required"):
+                    continue
+                if spec.get("type") == "integer":
+                    try:
+                        value = int(value)
+                    except (ValueError, TypeError):
+                        raise Error(key, "请输入整数") from None
+                if spec.get("type") == "boolean" and value in ("true", "false"):
+                    value = value == "true"
+                validate(spec, value, key)
+                q[key] = value
+            body = {}
+            if b := definition.get("requestBody"):
+                try:
+                    body = json.loads(await request.body() or b"{}")
+                except Exception:
+                    raise Error("body", "请求格式错误") from None
+                validate(b["content"]["application/json"]["schema"], body, "body")
+            data = await run_in_threadpool(
+                dispatch, op, q, {snake(k): v for k, v in body.items()}, method
+            )
+            if isinstance(data, Response):
+                return data
+            return JSONResponse(
+                dict(code="OK", message="成功", requestId=rid, data=data),
+                status_code=status,
+            )
+        except Error as exc:
+            return JSONResponse(
+                dict(
+                    code=exc.code,
+                    message=exc.message,
+                    requestId=rid,
+                    data=dict(fieldErrors=exc.fields),
+                ),
+                status_code=exc.status,
+            )
+        except Exception as exc:
+            logging.getLogger("my_stock").error("%s %s %s", op, rid, type(exc).__name__)
+            return JSONResponse(
+                dict(
+                    code="UPSTREAM_ERROR",
+                    message="数据暂不可用",
+                    requestId=rid,
+                    data={},
+                ),
+                status_code=503,
+            )
+
+    return handler
+
+
+for path, operations in contract["paths"].items():
+    for method, definition in operations.items():
+        app.add_api_route(
+            "/api/v1" + path,
+            route(method, definition),
+            methods=[method.upper()],
+            operation_id=definition["operationId"],
+            status_code=int(next(iter(definition["responses"]))),
+        )
+
+
+@app.get("/{path:path}", include_in_schema=False)
+def spa(path: str):
+    root = (ROOT / "frontend/dist").resolve()
+    index = root / "index.html"
+    if path.split("/")[0] == "api" or not index.is_file():
+        raise HTTPException(404)
+    file = (root / path).resolve()
+    if not file.is_relative_to(root):
+        raise HTTPException(404)
+    return FileResponse(file if file.is_file() else index)
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        app,
+        host=os.getenv("MY_STOCK_HOST", "0.0.0.0"),
+        port=int(os.getenv("MY_STOCK_PORT", "8686")),
+        access_log=False,
+    )

@@ -1,0 +1,531 @@
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+
+from . import config, funnel, ledger
+from .adapters import ths
+from .adapters.quote_router import Router
+from .db import (
+    D,
+    db,
+    dto,
+    insert,
+    market,
+    money,
+    now,
+    one,
+    require,
+    rows,
+    settings,
+    stamp,
+    today,
+    trading,
+    update,
+)
+from .db import boards as ledger_boards
+
+router = Router()
+paused = False
+last_poll = None
+current_quotes = {}
+pool = ThreadPoolExecutor(4)
+poll_lock = threading.Lock()
+delivery_lock = threading.Lock()
+inflight = set()
+last = {"portfolio": 0, "watchlist": 0}
+
+
+def session():
+    t = now().strftime("%H:%M")
+    if not trading(today()):
+        return "CLOSED_NON_TRADING_DAY"
+    return (
+        "TRADING"
+        if "09:15" <= t <= "11:30" or "13:00" <= t <= "15:05"
+        else "CLOSED_OFF_HOURS"
+    )
+
+
+def llm_status(s):
+    if not s.get("llm_base_url"):
+        return "UNCONFIGURED"
+    return "OK" if config.llm_ok else "DEGRADED_TEMPLATE"
+
+
+def watch(c):
+    with market() as m:
+        previous = m.execute(
+            "select max(trade_date) from trading_calendar where trade_date<? and is_open",
+            [today()],
+        ).fetchone()[0]
+    allowed = ledger_boards(settings(c))
+    candidates = rows(
+        c,
+        """select f.* from funnel_candidates f left join watchlist_items w on w.code=f.code
+ where run_id=(select max(id) from funnel_runs where status in ('SUCCESS','PARTIAL'))
+ and tier='TOP_PICK' and f.intraday_watch_enabled and not removed_from_today and board_allowed and not capital_insufficient
+ and (source='SYSTEM' or w.intraday_watch_enabled)""",
+    )
+
+    return [
+        v
+        for v in candidates
+        if v["board"] in allowed and v["trade_date"] in (str(previous), today())
+    ]
+
+
+def status(c):
+    phase = session()
+    next_time = None
+    for n in range(18):
+        day = (now().date() + timedelta(days=n)).isoformat()
+        if not trading(day):
+            continue
+        next_time = next(
+            (
+                day + "T" + t + ":00+08:00"
+                for t in ("09:15", "13:00")
+                if n or t > now().strftime("%H:%M")
+            ),
+            None,
+        )
+        if next_time:
+            break
+    return dict(
+        marketPhase=phase,
+        isPaused=paused,
+        statusText="巡检已暂停"
+        if paused
+        else "休市中"
+        if phase != "TRADING"
+        else "行情中断"
+        if router.state == "BOTH_DOWN"
+        else "盘中巡检中",
+        lastPollAt=last_poll,
+        nextSessionAt=next_time,
+        quoteSourceState=router.state,
+        quoteSourceLabel={
+            "PRIMARY_THS": "同花顺",
+            "FALLBACK_AKSHARE": "东财备源",
+            "BOTH_DOWN": "双源中断",
+        }[router.state],
+        llmStatus=llm_status(settings(c)),
+        portfolioCount=c.execute("select count(*) from portfolio_positions").fetchone()[
+            0
+        ],
+        watchlistCount=len(watch(c)),
+        mutedCodesToday=[
+            r[0]
+            for r in c.execute(
+                "select code from alert_daily_mutes where trade_date=?", (today(),)
+            )
+        ],
+    )
+
+
+def gate(c, key, day, code):
+    if one(
+        c, "select 1 from alert_daily_mutes where trade_date=? and code=?", day, code
+    ):
+        return "MUTED"
+    if one(
+        c, "select 1 from alert_logs where dedup_key=? and push_status='DELIVERED'", key
+    ):
+        return "SUPPRESSED"
+    if not settings(c)["dingtalk_webhook_url"]:
+        return "SKIPPED_NO_WEBHOOK"
+    return "FAILED"
+
+
+def emit(
+    signal, title, text, level="BLUE", queue="SYSTEM", code=None, name=None, **extra
+):
+    day = today()
+    key = f"{day}:{code or 'SYS'}:{signal}"
+    with db(True) as c:
+        base = settings(c)["intranet_base_url"].rstrip("/")
+        path = (
+            ("/portfolio/" if queue == "PORTFOLIO" else "/stock/") + code
+            if code
+            else "/"
+        )
+        body = f"### {title}\n\n{text}" + (
+            f"\n\n[查看详情]({base}{path})" if base else ""
+        )
+        state = gate(c, key, day, code)
+        i = insert(
+            c,
+            "alert_logs",
+            dict(
+                trade_date=day,
+                triggered_at=stamp(),
+                level=level,
+                queue_type=queue,
+                code=code,
+                name=name,
+                signal_type=signal,
+                dedup_key=key,
+                title=title,
+                plain_advice=text,
+                markdown_payload=body,
+                push_status=state,
+                **extra,
+            ),
+        )
+    if state == "FAILED":
+        deliver(i)
+    return i
+
+
+def deliver(i, retry=0):
+    with db(True) as c:
+        a = require(one(c, "select * from alert_logs where id=?", i))
+        key = a["dedup_key"]
+        if a["push_status"] == "DELIVERED":
+            return dto(a)
+        state = gate(c, key, a["trade_date"], a["code"])
+        with delivery_lock:
+            if key in inflight:
+                state = "SUPPRESSED"
+            if state == "FAILED":
+                inflight.add(key)
+        if state != "FAILED":
+            update(c, "alert_logs", dict(push_status=state), "id=?", i)
+            return dto(a) | dict(pushStatus=state)
+        s = settings(c)
+    try:
+        try:
+            ok = config.ding(s, a["title"], a["markdown_payload"])
+        except Exception:
+            ok = False
+        with db(True) as c:
+            update(
+                c,
+                "alert_logs",
+                dict(
+                    push_status="DELIVERED" if ok else "FAILED",
+                    retry_count=retry,
+                    error_detail=None if ok else "推送失败",
+                ),
+                "id=?",
+                i,
+            )
+            if ok and a["signal_type"] == "EX_DIVIDEND":
+                c.execute(
+                    "update corporate_action_adjustments set dingtalk_notified=1 where code=? and ex_date=? and account_type='REAL'",
+                    (a["code"], a["trade_date"]),
+                )
+            result = dto(one(c, "select * from alert_logs where id=?", i))
+    finally:
+        with delivery_lock:
+            inflight.discard(key)
+    if not ok and retry < 3:
+        timer = threading.Timer((5, 30, 120)[retry], deliver, args=(i, retry + 1))
+        timer.daemon = True
+        timer.start()
+    return result
+
+
+def signals(c, p, price, change, s):
+    code = p["code"]
+    price = D(price)
+    stop = D(p["stop_loss_price"])
+    target = D(p["target_profit_price"])
+    cost = D(p["avg_cost_incl_fee"])
+    fields = dict(
+        latest_price=money(price), latest_change_pct=change, latest_price_at=stamp()
+    )
+    triggers = []
+    if price <= stop:
+        triggers.append(("STOP_LOSS", "红牌止损", stop))
+    if price >= target:
+        triggers.append(("TARGET_PROFIT", "目标止盈", target))
+    if p["trailing_enabled"] and (
+        p["trailing_activated"]
+        or price >= cost * (1 + D(s["trailing_activate_pct"]) / 100)
+    ):
+        high = max(price, D(p["trailing_high_price"] or "0"))
+        line = max(stop, high * (1 - D(s["trailing_drawdown_pct"]) / 100))
+        fields.update(
+            trailing_activated=True,
+            trailing_high_price=money(high),
+            trailing_stop_price=money(line, "0.001"),
+        )
+        if price <= line:
+            triggers.append(("TRAILING_STOP", "移动止盈", line))
+    update(c, "portfolio_positions", fields, "code=?", code)
+    v = ledger.view(c, p | fields)
+    if v["holdingTradingDays"] >= s["time_stop_trading_days"] and D(
+        s["time_stop_min_pnl_pct"]
+    ) <= D(v["unrealizedPnlPct"]) <= D(s["time_stop_max_pnl_pct"]):
+        triggers.append(("TIME_STOP", "时间止损", cost))
+    for signal, label, reference in triggers:
+        free, frozen = v["sellableShares"], v["frozenShares"]
+        text = f"现价 {price} 元，参考线 {reference} 元，成本 {cost} 元，浮盈亏 {v['unrealizedPnlPct']}%。今日可卖 {free} 股，另有 {frozen} 股受 T+1 限制明日开盘处置。"
+        text += (
+            f"已持有 {v['holdingTradingDays']} 个交易日，建议评估换股。"
+            if signal == "TIME_STOP"
+            else "请按计划控制风险。"
+        )
+        if signal == "TRAILING_STOP":
+            text += f"最高价 {high} 元。"
+        yield dict(
+            signal=signal,
+            title=f"【{label}】{p['name']}（{code}）",
+            text=text,
+            level="RED" if signal == "STOP_LOSS" else "ORANGE",
+            queue="PORTFOLIO",
+            code=code,
+            name=p["name"],
+            trigger_price=money(price),
+            reference_price=str(reference),
+            t1_sellable_shares=free,
+            t1_frozen_shares=frozen,
+        )
+
+
+def intraday(s):
+    with db() as c:
+        r = funnel.snapshot(c)
+    if not r:
+        return False
+    try:
+        indexes = {
+            i["thscode"]: i
+            for i in ths.items(
+                ths.INDEX + "prices/snapshot", thscodes=",".join(ths.BROAD)
+            )
+        }
+        count = ths.get(ths.SPECIAL + "limit-down-pool")["pagination"]["total"]
+        for key, index in zip(("sh", "hs300"), ths.BROAD, strict=False):
+            r[key + "_close"] = money(indexes[index]["last_price"])
+            r[key + "_change_pct"] = money(indexes[index]["price_change_ratio_pct"])
+    except Exception:
+        return False
+    previous = r["level"]
+    for k in ("id", "created_at", "level_label"):
+        r.pop(k)
+    r.update(snapshot_phase="INTRADAY", trade_date=today(), limit_down_count=count)
+    with db(True) as c:
+        level = funnel.save_temp(c, s, r)
+    if level == "RED" and previous != "RED":
+        pool.submit(
+            emit,
+            "MARKET_RED",
+            "大盘转红",
+            "暂停新买点，关注持仓风险。",
+            "RED",
+            "MARKET",
+        )
+    return (
+        level != "RED"
+        and previous != "RED"
+        and not (previous == "GREEN" and level == "YELLOW")
+    )
+
+
+def poll(force=False):
+    global last_poll
+    if not poll_lock.acquire(False):
+        return 0
+    try:
+        live = session() == "TRADING" and not paused
+        if not live and not force:
+            return 0
+        with db() as c:
+            s = settings(c)
+            due = {
+                k: force or time.time() - last[k] >= s[k + "_poll_interval_sec"]
+                for k in last
+            }
+            if not any(due.values()):
+                return 0
+            positions = (
+                rows(c, "select * from portfolio_positions") if due["portfolio"] else []
+            )
+            watches = watch(c) if due["watchlist"] else []
+            observing = (
+                rows(
+                    c,
+                    "select thscode from watchlist_items where intraday_watch_enabled",
+                )
+                if due["watchlist"]
+                else []
+            )
+        for k in due:
+            if due[k]:
+                last[k] = time.time()
+        codes = sorted({p["thscode"] for p in positions + watches + observing})
+        last_poll = stamp()
+        if not codes:
+            if live and due["portfolio"] and router.state != "BOTH_DOWN":
+                intraday(s)
+            return 0
+        quotes = router.fetch(
+            codes,
+            lambda: pool.submit(
+                emit, "OPS_QUOTES", "行情中断", "实时行情暂断，正在重连"
+            ),
+        )
+        if not quotes:
+            return 0
+        notifications = []
+        current_quotes.update(
+            {t: (today(), price, change) for t, (price, change) in quotes.items()}
+        )
+        with db(True) as c:
+            for p in positions:
+                q = quotes.get(p["thscode"])
+                current = ledger.position(c, p["code"])
+                if not q or not current:
+                    continue
+                if live:
+                    notifications.extend(signals(c, current, *q, s))
+                else:
+                    update(
+                        c,
+                        "portfolio_positions",
+                        dict(
+                            latest_price=q[0],
+                            latest_change_pct=q[1],
+                            latest_price_at=stamp(),
+                        ),
+                        "code=?",
+                        p["code"],
+                    )
+        for a in notifications:
+            pool.submit(emit, **a)
+        if live and intraday(s):
+            for w in watches:
+                q = quotes.get(w["thscode"])
+                if (
+                    q
+                    and D(w["buy_low"]) <= D(q[0]) <= D(w["buy_high"])
+                    and D(w["rr_ratio"]) >= D(s["min_rr_ratio"])
+                ):
+                    text = f"现价 {q[0]}，低吸 {w['buy_low']} 至 {w['buy_high']}，建议 {w['suggested_shares']} 股约 {w['suggested_amount']} 元，止损 {w['stop_loss_price']}，目标 {w['target_price']}，盈亏比 {w['rr_ratio']}。"
+                    pool.submit(
+                        emit,
+                        "LOW_BUY",
+                        "【低吸买点】" + w["name"],
+                        text,
+                        "GREEN",
+                        "WATCHLIST",
+                        w["code"],
+                        w["name"],
+                        trigger_price=q[0],
+                        reference_price=w["buy_high"],
+                    )
+        return len(quotes)
+    finally:
+        poll_lock.release()
+
+
+def actions():
+    failed = False
+    if config.secret("ths_api_key"):
+        try:
+            ths.download("adjustment-factors")
+        except ValueError:
+            failed = True
+    with market() as m:
+        events = rows(m, "select * from adjustment_factors where ex_date=?", today())
+    for e in events:
+        code = e["thscode"][:6]
+        with db(True) as c:
+            if not ledger.adjust(
+                c, code, today(), e["dividend_per_share"], e["per_share_bonus"]
+            ):
+                continue
+            p = ledger.position(c, code)
+        pool.submit(
+            emit,
+            "EX_DIVIDEND",
+            "除权折算告知",
+            f"已折算为 {p['total_shares']} 股，成本 {p['avg_cost_incl_fee']}，止损 {p['stop_loss_price']}，目标 {p['target_profit_price']}。",
+            code=code,
+            name=p["name"],
+        )
+
+    if failed:
+        return "PARTIAL"
+
+
+def brief(k, label):
+    with db() as c:
+        overview = ledger.overview(c)
+        level = funnel.snapshot(c).get("level")
+        names = "、".join(w["name"] for w in watch(c))
+        count = c.execute(
+            "select count(*) from alert_logs where trade_date=?", (today(),)
+        ).fetchone()[0]
+    plan = "休战防守" if level == "RED" else names or "暂无达标股，建议观望"
+    emit(
+        "BRIEF_" + k.upper(),
+        label,
+        f"实盘浮盈亏 {overview['totalUnrealizedPnl']} 元，今日警报 {count} 条。{plan}。",
+        queue="BRIEF",
+    )
+
+
+def job(name, fn):
+    start = time.monotonic()
+    try:
+        result = fn()
+        state = {"FAILED": "FAILED", "PARTIAL": "WARN"}.get(result, "SUCCESS")
+    except Exception:
+        state = "FAILED"
+    with db(True) as c:
+        insert(
+            c,
+            "system_job_logs",
+            dict(
+                job_name=name,
+                status=state,
+                trade_date=today(),
+                summary="任务完成"
+                if state == "SUCCESS"
+                else "执行失败，请检查行情及配置",
+                duration_ms=int((time.monotonic() - start) * 1000),
+            ),
+        )
+
+
+def tick():
+    t = now().strftime("%H:%M")
+    with db() as c:
+        done = {
+            r[0]
+            for r in c.execute(
+                "select job_name from system_job_logs where trade_date=?", (today(),)
+            )
+        }
+        s = settings(c)
+        ran = one(c, "select id from funnel_runs where trade_date=?", today())
+    if (
+        t >= "08:30"
+        and "job_calendar_sync" not in done
+        and config.secret("ths_api_key")
+    ):
+        job("job_calendar_sync", ths.calendar)
+    if not trading(today()):
+        return
+    if t >= "08:50" and "job_ex_dividend_adjust" not in done:
+        job("job_ex_dividend_adjust", actions)
+    for k, label in [
+        ("premarket", "今日盘前作战速览"),
+        ("close", "今日收盘持仓小结"),
+        ("plan", "明日作战清单"),
+    ]:
+        name = "job_brief_" + k
+        if s[name[4:] + "_enabled"] and t == s[name[4:] + "_time"] and name not in done:
+            job(name, lambda k=k, label=label: brief(k, label))
+    if (
+        t >= "16:00"
+        and not ran
+        and not funnel.lock.locked()
+        and config.secret("ths_api_key")
+    ):
+        run = funnel.begin({}, "SCHEDULED" if t == "16:00" else "WAKE_CATCHUP")
+        pool.submit(job, "job_funnel_eod", lambda: funnel.execute(run))
