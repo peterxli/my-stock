@@ -193,7 +193,7 @@ def dispatch(op, q, r, method):
         run = funnel.begin(r)
         threading.Thread(
             target=funnel.execute,
-            args=(run, r.get("sync_market_data", True)),
+            args=(run, r.get("sync_market_data", True), bool(r.get("trade_date"))),
             daemon=True,
         ).start()
         return run

@@ -3,7 +3,7 @@ import os
 import re
 import sqlite3
 from contextlib import closing, contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP
 from decimal import Decimal as D
 from pathlib import Path
@@ -184,4 +184,84 @@ def calendar_fallback(day):
     try:
         return d.weekday() < 5 and chinese_calendar.is_workday(d)
     except NotImplementedError:
-        return False
+        return d.weekday() < 5
+
+
+_URL_USERINFO_RE = re.compile(r"(https?://)[^/\s'\"<>?#@]+@")
+_URL_QUERY_RE = re.compile(r"(https?://[^\s'\"<>?]+)\?[^\s'\"<>]+")
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(['\"]?authorization['\"]?\s*[:=]\s*)"
+    r"(?:"
+    r"\"(?:\\.|[^\"])*\""
+    r"|'(?:\\.|[^'])*'"
+    r"|(?:digest|aws4-hmac-sha256)\s+(?:[\w.-]+\s*=\s*(?:\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'|[^\s,;'\")}\]<>]+)"
+    r"(?:\s*,\s*[\w.-]+\s*=\s*(?:\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'|[^\s,;'\")}\]<>]+))*|[^\s,;'\")}\]<>]+)"
+    r"|(?:bearer|basic|api[_-]?key|token)\s+(?:\[REDACTED\]|[^\s,;'\")}\]&<>]+)"
+    r"|(?:\[REDACTED\]|[^\s,;'\")}\]&<>]+)"
+    r")"
+)
+_BEARER_RE = re.compile(r"(?i)\b(bearer)\s+(?:\[REDACTED\]|[^\s,;'\")}\]<>]+)")
+_KV_SECRET_RE = re.compile(
+    r"(?i)(['\"]?(?:x-api-key|api[_-]?key|authorization|access[_-]?token|token|secret|"
+    r"presigned_url|x-amz-signature|x-amz-credential|x-amz-security-token|"
+    r"signature|sig)['\"]?\s*[:=]\s*)(?:\[REDACTED\]|\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'|[^\s,;'\")}\]&<>]+)"
+)
+_AKIA_RE = re.compile(r"\bAKIA[0-9A-Z]{8,}\b")
+
+
+def sanitize(text, extra_secrets=()):
+    """Redact API keys, auth headers, tokens, URL userinfo, and presigned S3 query strings."""
+    s = "" if text is None else str(text)
+    for sec in extra_secrets or ():
+        if sec and isinstance(sec, str) and len(sec) >= 4:
+            s = s.replace(sec, "[REDACTED]")
+    s = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", s)
+    s = _URL_QUERY_RE.sub(r"\1?[REDACTED]", s)
+    s = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", s)
+    s = _BEARER_RE.sub(r"\1 [REDACTED]", s)
+    s = _KV_SECRET_RE.sub(r"\1[REDACTED]", s)
+    s = _AKIA_RE.sub("[REDACTED]", s)
+    return s.strip()[:300]
+
+
+class StageError(ValueError):
+    """Structured, sanitized stage exception for sync/funnel observability."""
+
+    def __init__(self, stage, detail, extra_secrets=()):
+        self.stage = stage
+        self.detail = sanitize(detail, extra_secrets=extra_secrets)
+        super().__init__(f"[{stage}] {self.detail}")
+
+
+def future_trading_days(m, day, count):
+    """Return exactly `count` strictly increasing trading dates > `day`.
+
+    Queries `trading_calendar` first; when THS official calendar ends at today,
+    extrapolates future weekdays (Mon-Fri) excluding known closed holidays.
+    """
+    if count <= 0:
+        return []
+    known_open = [
+        str(r[0])
+        for r in m.execute(
+            "select trade_date from trading_calendar where is_open and trade_date>? order by 1 limit ?",
+            [day, count],
+        ).fetchall()
+    ]
+    if len(known_open) >= count:
+        return known_open[:count]
+    cursor = date.fromisoformat(known_open[-1] if known_open else str(day))
+    closed = {
+        str(r[0])
+        for r in m.execute(
+            "select trade_date from trading_calendar where not is_open and trade_date>?",
+            [cursor],
+        ).fetchall()
+    }
+    dates = list(known_open)
+    while len(dates) < count:
+        cursor += timedelta(days=1)
+        iso = cursor.isoformat()
+        if cursor.weekday() < 5 and iso not in closed:
+            dates.append(iso)
+    return dates

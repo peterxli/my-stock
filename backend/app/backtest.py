@@ -16,6 +16,7 @@ from .db import (
     db,
     dto,
     dumps,
+    future_trading_days,
     insert,
     market,
     money,
@@ -161,13 +162,7 @@ def forecasts(m, day, s, signals):
                 missing.append((e, b))
     if missing:
         # The exchange calendar supplies only timestamp labels, never future quotes.
-        dates = [
-            str(d[0])
-            for d in m.execute(
-                "select trade_date from trading_calendar where is_open and trade_date>? order by 1 limit ?",
-                [day, n],
-            ).fetchall()
-        ]
+        dates = future_trading_days(m, day, n)
         if len(dates) != n:
             raise ValueError("缺少预测日历")
         predicted = predict.run(

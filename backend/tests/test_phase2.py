@@ -29,7 +29,7 @@ from app.adapters import ths
 
 @pytest.fixture
 def pick(storage):
-    run = funnel.begin({})
+    run = funnel.begin({"trade_date": DAY})
     funnel.lock.release()
     with db.db(True) as c:
         db.update(c, "funnel_runs", dict(status="SUCCESS"))

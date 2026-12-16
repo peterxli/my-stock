@@ -9,6 +9,7 @@ from .adapters.quote_router import Router
 from .db import (
     TZ,
     D,
+    StageError,
     db,
     dto,
     insert,
@@ -534,11 +535,15 @@ def notify_failure(name):
 
 def job(name, fn, day, attempt):
     start = time.monotonic()
+    stage_note = ""
     try:
         result = fn()
         state = {"FAILED": "FAILED", "PARTIAL": "WARN", "WARN": "WARN"}.get(
             result, "SUCCESS"
         )
+    except StageError as exc:
+        state = "FAILED"
+        stage_note = f"[{exc.stage}] "
     except Exception:
         state = "FAILED"
     if state == "SUCCESS":
@@ -548,7 +553,7 @@ def job(name, fn, day, attempt):
     elif state == "WARN":
         summary = "部分完成，请检查行情及配置"
     else:
-        summary = "执行失败，请检查行情及配置"
+        summary = f"{stage_note}执行失败，请检查行情及配置"
     with db(True) as c:
         insert(
             c,
@@ -691,7 +696,9 @@ def schedule():
         and (attempt := due("job_funnel_eod"))
         and config.secret("ths_api_key")
     ):
-        run = funnel.begin({}, "SCHEDULED" if t == "16:00" else "WAKE_CATCHUP")
+        run = funnel.begin(
+            {"trade_date": day}, "SCHEDULED" if t == "16:00" else "WAKE_CATCHUP"
+        )
         funnel_future = pool.submit(
             job, "job_funnel_eod", lambda: funnel.execute(run), day, attempt
         )
