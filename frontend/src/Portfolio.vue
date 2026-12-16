@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
 import { useRoute } from "vue-router";
-import { api, useDesk, resource, download, date, poll } from "./api";
+import { api, useDesk, resource, download, poll } from "./api";
 import { listing } from "./list";
 import { cn, tone } from "./labels";
 import type { PortfolioTradeDto } from "./contract";
@@ -64,27 +64,8 @@ function undo(t: PortfolioTradeDto) {
       return "已撤销并重算持仓与资金";
     });
 }
-const paper = resource(async () =>
-  tab.value === 1 ? api("getPaperOverview") : undefined,
-);
-const runs = resource(async () =>
-  tab.value === 2 ? api("listBacktests") : undefined,
-);
-const startDate = ref(date(-365)),
-  endDate = ref(date());
-function submit() {
-  desk.act(async () => {
-    const result = await api("createBacktest", {
-      body: {
-        mode: "FAST_DISCIPLINE",
-        startDate: startDate.value,
-        endDate: endDate.value,
-      },
-    });
-    runs.retry();
-    return "快速纪律回测 · " + cn(result.status);
-  });
-}
+import Paper from "./Paper.vue";
+import Backtest from "./Backtest.vue";
 </script>
 <template>
   <div class="row mb-4">
@@ -225,59 +206,5 @@ function submit() {
           :total="data.total"
       /></template></section
   ></template>
-  <section v-if="tab === 1" class="panel">
-    <State
-      :loading="paper.loading.value"
-      :error="paper.error.value"
-      :retry="paper.retry"
-    />
-    <template v-if="paper.data.value"
-      ><h3>
-        模拟资产 {{ paper.data.value.totalAssets }} 元 ·
-        <span :class="tone(paper.data.value.totalReturnPct)"
-          >{{ paper.data.value.totalReturnPct }}%</span
-        >
-      </h3>
-      <p
-        v-if="
-          !paper.data.value.positions.length &&
-          !paper.data.value.totalClosedTrades
-        "
-      >
-        10 万模拟仓正在等待首个符合低吸与温度计条件的交易信号自动建仓
-      </p>
-      <p v-for="p in paper.data.value.positions">
-        {{ p.name }} {{ p.totalShares }} 股 · 成本 {{ p.avgCostInclFee }}
-      </p></template
-    >
-  </section>
-  <section v-if="tab === 2" class="panel">
-    <form class="row" @submit.prevent="submit">
-      快速纪律回测<input
-        required
-        type="date"
-        v-model="startDate"
-        :max="endDate"
-        aria-label="开始日期"
-      /><input
-        required
-        type="date"
-        v-model="endDate"
-        :max="date()"
-        aria-label="结束日期"
-      /><button class="primary">开始回测</button>
-    </form>
-    <State
-      :loading="runs.loading.value"
-      :error="runs.error.value"
-      :retry="runs.retry"
-    />
-    <p v-if="!runs.data.value?.items.length">
-      选择回测时间与纪律参数，点击「开始回测」检验过去 1~2 年的策略实战表现
-    </p>
-    <p v-for="r in runs.data.value?.items">
-      {{ r.startDate }} 至 {{ r.endDate }} · {{ cn(r.mode) }} ·
-      {{ cn(r.status) }} {{ r.progressPct }}%
-    </p>
-  </section>
+  <Paper v-if="tab === 1" /><Backtest v-if="tab === 2" />
 </template>

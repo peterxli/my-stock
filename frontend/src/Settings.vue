@@ -288,9 +288,7 @@ async function backup() {
   jobs.retry();
   return !r.localOk
     ? "本地备份失败"
-    : r.nasStatus === "FAILED"
-      ? "本地备份已完成，NAS 目录不可写请检查挂载"
-      : "备份完成：本地已保存至 " +
+    : "备份完成：本地已保存至 " +
         r.localPath +
         "（NAS 同步：" +
         cn(r.nasStatus) +
@@ -430,7 +428,8 @@ function restore() {
     <p class="line" v-for="j in jobs.data.value?.jobs">
       {{ j.createdAt }} · {{ jobTitle(j.jobName) }} · {{ cn(j.status) }} ·
       {{ j.durationMs }} 毫秒 · {{ j.summary }}
-      <b v-if="j.nasStatus">NAS {{ cn(j.nasStatus) }}</b>
+      <small v-if="j.localPath">本地备份 · {{ j.localPath }}</small
+      ><b v-if="j.nasStatus">NAS {{ cn(j.nasStatus) }}</b>
     </p>
   </section>
 </template>

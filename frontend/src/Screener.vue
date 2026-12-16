@@ -23,7 +23,7 @@ const desk = useDesk(),
   watchTab = ref(false),
   near = ref(false);
 const list = listing(
-  { keyword: "", sources: "", patterns: "", minRrOnly: "" },
+  { tradeDate: "", keyword: "", sources: "", patterns: "", minRrOnly: "" },
   ({ minRrOnly, ...q }) =>
     api("listScreenerCandidates", { ...q, minRrOnly: !!minRrOnly }),
 );
@@ -179,7 +179,11 @@ function exportAll() {
         placeholder="代码 / 名称 / 板块"
         aria-label="精选关键字"
       />
-      <select v-model="draft.sources" aria-label="来源">
+      <input
+        type="date"
+        aria-label="选股交易日"
+        v-model="draft.tradeDate"
+      /><select v-model="draft.sources" aria-label="来源">
         <option value="">所有来源</option>
         <option v-for="(v, k) in sources" :value="k">{{ v }}</option>
       </select>

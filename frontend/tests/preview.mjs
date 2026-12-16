@@ -166,6 +166,38 @@ const settings = {
   kronosPredDays: 8,
   backupRetentionDays: 30,
 };
+const navCurve = bars.map(({ date }, i) => ({
+  date,
+  paperReturnPct: i * 0.08 + Math.sin(i / 4),
+  realReturnPct: i * 0.05 + Math.sin(i / 6),
+  hs300ReturnPct: i * 0.02 + Math.sin(i / 8),
+}));
+const run = {
+  ...sample("BacktestRunDto"),
+  id: 7,
+  mode: "FAST_DISCIPLINE",
+  startDate: day(-365),
+  endDate: day(0),
+  status: "SUCCESS",
+  progressPct: 100,
+  totalTrades: 1,
+  totalReturnPct: "8.52",
+  annualReturnPct: "8.52",
+  maxDrawdownPct: "-2.00",
+  winRatePct: "100",
+  equityCurve: navCurve.map((p) => ({
+    date: p.date,
+    strategyNav: 1 + p.paperReturnPct / 100,
+    hs300Nav: 1 + p.hs300ReturnPct / 100,
+    drawdownPct: -1 + Math.cos(p.paperReturnPct * 2),
+  })),
+};
+const stock = {
+  name: "测试股份",
+  code: "600001",
+  shares: 400,
+  buyDate: day(-9),
+};
 const payloads = {
   dashboard: {
     temperature: process.env.RED_FIXTURE
@@ -247,11 +279,63 @@ const payloads = {
   settings,
   "system/jobs": {
     health: { ...sample("HealthDto"), residentMemoryMb: 126 },
-    jobs: [],
+    jobs: [
+      {
+        id: 1,
+        jobName: "job_daily_backup",
+        status: "WARN",
+        durationMs: 128,
+        summary: "本地备份完成",
+        localPath: "data/backups/20261216/",
+        nasStatus: "FAILED",
+        createdAt: day(0),
+      },
+    ],
   },
-  backtests: page([]),
+  backtests: page([run]),
+  "backtests/7": run,
+  "backtests/7/trades": page([
+    {
+      ...stock,
+      id: 1,
+      buyPrice: "10",
+      sellPrice: "11",
+      sellDate: day(-2),
+      sellReason: "TARGET_PROFIT",
+      totalFee: "12",
+      netPnl: "388",
+      returnPct: "9.70",
+    },
+  ]),
+  "paper/trades": page([
+    {
+      ...stock,
+      id: 1,
+      side: "BUY",
+      matchMode: "EOD_BACKFILL",
+      triggerReason: "LOW_BUY",
+      tradeDate: stock.buyDate,
+      price: "10",
+      grossAmount: "4000",
+      totalFee: "5.04",
+    },
+  ]),
   "paper/overview": {
     ...sample("PaperOverviewDto"),
+    navCurve,
+    positions: [
+      {
+        ...stock,
+        totalShares: 400,
+        avgCostInclFee: "10.013",
+        latestPrice: "9.00",
+        unrealizedPnlPct: "-10.11",
+        stopLossPrice: "9.3",
+        targetProfitPrice: "11.4",
+        pendingLimitDownSell: true,
+        trailingActivated: false,
+      },
+    ],
     totalClosedTrades: 0,
     totalAssets: "100000",
     totalReturnPct: "0.00",
@@ -270,6 +354,12 @@ createServer((req, res) => {
         dayChangePct: "0.84",
         bars: bars.slice(-Number(url.searchParams.get("bars"))),
         kronosPoints,
+        newsList: ["POSITIVE", "NEGATIVE", "NEUTRAL"].map((sentiment) => ({
+          sentiment,
+          title: "测试公告",
+          publishedAt: day(0),
+          plainInterpretation: "公告解读测试。",
+        })),
         l1Checks: rules,
         valuationSummary: "估值处于近三年中位水平。",
       };

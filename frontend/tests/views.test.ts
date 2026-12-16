@@ -361,3 +361,154 @@ it("无效股数忽略已在途的旧预览", async () => {
   expect(root.textContent).not.toContain("999.99");
   expect(root.textContent).toContain("100 股的整数倍");
 });
+it("模拟仓二次确认后才提交并刷新", async () => {
+  const paper = { positions: [], navCurve: [], totalClosedTrades: 0 };
+  const fetch = await render(Portfolio, {
+    "portfolio/overview": { positions: [] },
+    "portfolio/trades": { items: [] },
+    "paper/overview": paper,
+    "paper/reset": paper,
+    "paper/trades": { items: [], total: 0 },
+  });
+  const click = (label: string) =>
+    Array.from(root.querySelectorAll("button"))
+      .find((b) => b.textContent?.trim() === label)!
+      .click();
+  click("10 万系统模拟仓");
+  await flush();
+  expect(root.textContent).toContain(
+    "10万模拟仓正在等待首个符合低吸与温度计条件的交易信号自动建仓",
+  );
+  const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+  vi.stubGlobal("confirm", confirm);
+  click("重置 10 万模拟仓");
+  expect(confirm).toHaveBeenCalledWith(
+    "确定重置『10 万系统模拟仓』？清空历史模拟记录后将重新从 100,000 元起跑，不影响你的实盘账本。",
+  );
+  expect(fetch.mock.calls.some(([url]) => url.endsWith("/reset"))).toBe(false);
+  click("重置 10 万模拟仓");
+  await flush();
+  expect(fetch).toHaveBeenCalledWith(
+    "/api/v1/paper/reset",
+    expect.objectContaining({ body: '{"confirmed":true}', method: "POST" }),
+  );
+  expect(
+    fetch.mock.calls.filter(([url]) => url.includes("/paper/trades")),
+  ).toHaveLength(2);
+});
+it("回测模式切换、95天拦截、参数类型及完成后加载交割", async () => {
+  const { default: Backtest } = await import("../src/Backtest.vue");
+  const payload: Record<string, unknown> = {
+    settings: { ...settings, boardMainEnabled: true },
+    backtests: { items: [], total: 0 },
+    "backtests/9": {
+      id: 9,
+      status: "SUCCESS",
+      equityCurve: [],
+      totalTrades: 0,
+    },
+    "backtests/9/trades": { items: [], total: 0 },
+  };
+  const fetch = await render(Backtest, payload);
+  const mode = root.querySelector<HTMLSelectElement>(
+    '[aria-label="回测模式"]',
+  )!;
+  mode.value = "FULL_KRONOS_AI";
+  mode.dispatchEvent(new Event("change"));
+  await flush();
+  const submit = root.querySelector<HTMLButtonElement>("form button.primary")!;
+  expect(submit.disabled).toBe(false);
+  const ranges = root.querySelectorAll<HTMLButtonElement>(
+    "form button[type=button]",
+  );
+  ranges[2].click();
+  await flush();
+  expect(submit.disabled).toBe(true);
+  expect(root.textContent).toContain("95");
+  ranges[0].click();
+  await flush();
+  payload.backtests = { id: 9, status: "PENDING", items: [], total: 0 };
+  root.querySelector("form")!.dispatchEvent(new Event("submit"));
+  await flush();
+  const post = fetch.mock.calls.find(([, o]) => o.method === "POST")!;
+  expect(JSON.parse(String(post[1].body))).toMatchObject({
+    mode: "FULL_KRONOS_AI",
+    initialCapital: "100000",
+    enableTemperatureGate: true,
+    boards: expect.arrayContaining(["MAIN"]),
+  });
+  expect(
+    fetch.mock.calls.some(([url]) =>
+      url.startsWith("/api/v1/backtests/9/trades?"),
+    ),
+  ).toBe(true);
+});
+it("切换历史运行时取消旧请求，卸载时取消当前轮询", async () => {
+  const { default: Backtest } = await import("../src/Backtest.vue");
+  const first = {
+    id: 1,
+    status: "RUNNING",
+    progressPct: 15,
+    mode: "FAST_DISCIPLINE",
+  };
+  const second = { ...first, id: 2, progressPct: 40 };
+  const fetch = await render(Backtest, {
+    settings,
+    backtests: { items: [first, second], total: 2 },
+    "backtests/1": first,
+    "backtests/2": second,
+  });
+  const history = root.querySelector<HTMLSelectElement>(
+    '[aria-label="历史运行"]',
+  )!;
+  const signal = (id: number) =>
+    fetch.mock.calls.find(([url]) => url.endsWith("/backtests/" + id))![1]
+      .signal!;
+  history.value = "2";
+  history.dispatchEvent(new Event("change"));
+  await flush();
+  expect(signal(1).aborted).toBe(true);
+  expect(root.textContent).toContain("40%");
+  expect(signal(2).aborted).toBe(false);
+  app.unmount();
+  expect(signal(2).aborted).toBe(true);
+  app = createApp({ render: () => h("div") });
+  app.mount(root);
+});
+it.each([
+  ["SUCCESS", "成功"],
+  ["FAILED", "失败"],
+  ["UNCONFIGURED", "未配置"],
+])("目录校验与备份结果 %s", async (nasStatus, status) => {
+  const fetch = await render(Settings, {
+    settings: { ...settings, nasBackupDir: "/fixture" },
+    "settings/check-nas-path": { ok: true },
+    "system/backups/trigger": {
+      localOk: true,
+      localPath: "/fixture/local",
+      nasStatus,
+    },
+  });
+  const click = (label: string) =>
+    Array.from(root.querySelectorAll("button"))
+      .find((b) => b.textContent?.trim() === label)!
+      .click();
+  click("校验目录可写性");
+  await flush();
+  expect(fetch).toHaveBeenCalledWith(
+    "/api/v1/settings/check-nas-path",
+    expect.objectContaining({
+      body: '{"nasBackupDir":"/fixture"}',
+      method: "POST",
+    }),
+  );
+  expect(root.textContent).toContain("目录可写");
+  click("立即执行一次备份");
+  await flush();
+  expect(root.textContent).toContain(
+    "备份完成：本地已保存至 /fixture/local（NAS 同步：" + status + "）",
+  );
+  expect(
+    fetch.mock.calls.filter(([url]) => url.endsWith("/system/jobs?days=7")),
+  ).toHaveLength(2);
+});

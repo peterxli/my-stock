@@ -13,6 +13,7 @@ import {
 import { CanvasRenderer } from "echarts/renderers";
 import { api, resource, useDesk } from "./api";
 import { cn, tone, signed } from "./labels";
+import { chartEvents } from "./chartEvents";
 import { options } from "./chart";
 import State from "./State.vue";
 import Summary from "./Summary.vue";
@@ -46,37 +47,7 @@ watchEffect((cancel) => {
   if (!node || !stock?.bars.length) return;
   const chart = init(node);
   chart.setOption(options(stock, desk.dark));
-  const observer = new ResizeObserver(() => chart.resize());
-  observer.observe(node);
-  let timer = 0;
-  function touch(e: TouchEvent) {
-    clearTimeout(timer);
-    const t = e.touches[0],
-      rect = node!.getBoundingClientRect();
-    timer = window.setTimeout(
-      () =>
-        chart.dispatchAction({
-          type: "showTip",
-          x: t.clientX - rect.left,
-          y: t.clientY - rect.top,
-        }),
-      400,
-    );
-  }
-  function stop() {
-    clearTimeout(timer);
-  }
-  node.addEventListener("touchstart", touch, { passive: true });
-  node.addEventListener("touchend", stop);
-  node.addEventListener("touchmove", stop);
-  cancel(() => {
-    stop();
-    node.removeEventListener("touchstart", touch);
-    node.removeEventListener("touchmove", stop);
-    node.removeEventListener("touchend", stop);
-    observer.disconnect();
-    chart.dispose();
-  });
+  cancel(chartEvents(node, chart));
 });
 </script>
 <template>
@@ -107,8 +78,7 @@ watchEffect((cancel) => {
           s.kronosPoints.length
             ? "Kronos 中位虚线 · 阴影为预测区间"
             : "预测暂缺"
-        }}</span
-        ><b>低吸 {{ s.buyLow ?? "—" }}~{{ s.buyHigh ?? "—" }}</b
+        }}</span><b>低吸 {{ s.buyLow ?? "—" }}~{{ s.buyHigh ?? "—" }}</b
         ><b class="tag RED">止损 {{ s.stopLossPrice ?? "—" }}</b
         ><b class="tag ORANGE">目标 {{ s.targetPrice ?? "—" }}</b
         >盈亏比 {{ s.rrRatio ?? "—" }}
@@ -126,9 +96,8 @@ watchEffect((cancel) => {
       <article>
         <h3>公告与快讯</h3>
         <p v-if="!s.newsList.length">暂无公告</p>
-        <div v-for="n in s.newsList">
-          <small>{{ n.publishedAt }}</small
-          ><b
+        <div class="line pb-3" v-for="n in s.newsList">
+          <small>{{ n.publishedAt }}</small><b
             :class="
               n.sentiment === 'POSITIVE'
                 ? 'up'
@@ -139,7 +108,7 @@ watchEffect((cancel) => {
             >{{ cn(n.sentiment) }}</b
           >
           {{ n.title }}
-          <p>{{ n.plainInterpretation }}</p>
+          <p>一句话解读 · {{ n.plainInterpretation }}</p>
         </div>
       </article>
     </div></template

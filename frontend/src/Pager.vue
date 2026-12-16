@@ -4,7 +4,7 @@ const page = defineModel<number>("page", { required: true }),
 defineProps<{ pages: number; total: number; visible?: number }>();
 </script>
 <template>
-  <div class="row mt-3">
+  <div class="row mt-3 pager">
     <small v-if="visible != null"
       >本页共 {{ visible }} 条<span v-if="pages > 1">
         · 含观察股检索总数 {{ total }}</span
@@ -34,3 +34,17 @@ defineProps<{ pages: number; total: number; visible?: number }>();
     / {{ pages }}<button :disabled="page >= pages" @click="page++">下页</button>
   </div>
 </template>
+<style scoped>
+@media (max-width: 480px) {
+  .pager {
+    gap: 6px;
+  }
+  .pager small {
+    flex-basis: 100%;
+  }
+  .pager input.short {
+    width: 52px;
+    padding-inline: 5px;
+  }
+}
+</style>

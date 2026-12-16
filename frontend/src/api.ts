@@ -27,7 +27,7 @@ export async function api<K extends keyof Operations>(
   key: K,
   ...args: {} extends Operations[K]["params"]
     ? [Operations[K]["params"]?]
-    : [Operations[K]["params"]]
+    : [Operations[K]["params"], AbortSignal?]
 ): Promise<Operations[K]["result"]> {
   const [method, path] = routes[key];
   let url = String(path);
@@ -46,14 +46,25 @@ export async function api<K extends keyof Operations>(
       body: JSON.stringify(body),
       cache: "no-store",
       redirect: "error",
-      signal: AbortSignal.timeout(65000),
+      signal: args[1]
+        ? AbortSignal.any([args[1], AbortSignal.timeout(65000)])
+        : AbortSignal.timeout(65000),
     });
     if (
-      r.ok &&
       key.startsWith("export") &&
-      r.headers.get("content-type")?.includes("spreadsheetml")
-    )
-      return await r.blob();
+      r.ok &&
+      !r.headers.get("content-type")?.includes("json")
+    ) {
+      const blob = await r.blob();
+      if (
+        !blob.size ||
+        /^[\s\uFEFF]*[<{[]/.test(await blob.slice(0, 512).text())
+      )
+        throw new Fault("EXPORT", {}, "导出失败，未收到 Excel 文件");
+      const name = excelName(r.headers.get("content-disposition") || "");
+      if (name) filenames.set(blob, name);
+      return blob;
+    }
     const payload = await r.json();
     if (!r.ok || payload.code !== "OK") {
       const e = payload as ErrorResponse;
@@ -69,6 +80,8 @@ export async function api<K extends keyof Operations>(
         sensitive ? "" : e.message,
       );
     }
+    if (key.startsWith("export"))
+      throw new Fault("EXPORT", {}, "导出失败，未收到 Excel 文件");
     return payload.data;
   } catch (e) {
     if (e instanceof Fault) throw e;
@@ -154,10 +167,37 @@ export function date(offset = 0) {
     timeZone: "Asia/Shanghai",
   });
 }
-export function download(blob: Blob, title: string) {
+const filenames = new WeakMap<Blob, string>();
+export function excelName(header: string) {
+  const encoded = header.match(
+    /(?:^|;)\s*filename\*=UTF-8'[^']*'([^;]+)/i,
+  )?.[1];
+  const plain = header.match(/(?:^|;)\s*filename=(?:"([^"]+)"|([^;]+))/i);
+  for (const candidate of [encoded, plain?.[1] ?? plain?.[2]]) {
+    if (!candidate) continue;
+    try {
+      const value = (
+        candidate === encoded ? decodeURIComponent(candidate) : candidate
+      )
+        .trim()
+        .split(/[\\/]/)
+        .pop();
+      if (value && /^.+\.xlsx$/i.test(value) && !/[\x00-\x1f]/.test(value))
+        return value;
+    } catch {
+      /* malformed UTF-8, try plain filename */
+    }
+  }
+}
+export async function download(blob: Blob, title: string) {
+  const magic = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+  if (magic.join() !== "80,75,3,4")
+    throw new Fault("EXPORT", {}, "导出失败，Excel 文件格式错误");
+
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
-  a.download = title + "_" + date().replaceAll("-", "") + ".xlsx";
+  a.download =
+    filenames.get(blob) ?? title + "_" + date().replaceAll("-", "") + ".xlsx";
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
   return "已导出：" + a.download;
