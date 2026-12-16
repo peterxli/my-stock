@@ -1,111 +1,376 @@
+import logging
 import re
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from itertools import batched
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
 from app.config import secret
-from app.db import TZ, D, market, money, rows
+from app.db import TZ, D, StageError, market, money, rows, sanitize
 
 INDEX = "a-share-index/"
 SPECIAL = "a-share/special-data/"
 BROAD = {"000001.SH": ("上证指数", "BROAD"), "000300.SH": ("沪深300", "BROAD")}
+RETRY_DELAYS = (0, 0.5, 1.5, 3.0)
+_SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000
+_LOG = logging.getLogger("my_stock")
+
+
+def _extract_url_secrets(url):
+    if not url or not isinstance(url, str):
+        return []
+    secrets = [url]
+    try:
+        parsed = urlsplit(url)
+        for values in parse_qs(parsed.query).values():
+            for v in values:
+                if v and len(v) >= 4:
+                    secrets.append(v)
+    except Exception:
+        pass
+    return secrets
+
+
+def _parse_date(value):
+    if not value:
+        return None
+    if isinstance(value, date):
+        return value
+    s = str(value).strip()
+    if len(s) >= 10 and s[4] == "-" and s[7] == "-":
+        try:
+            return date.fromisoformat(s[:10])
+        except ValueError:
+            return None
+    if len(s) == 8 and s.isdigit():
+        try:
+            return date.fromisoformat(s)
+        except ValueError:
+            return None
+    return None
 
 
 def get(path, **params):
     key = secret("ths_api_key")
     if not key:
         raise ValueError("同花顺未配置")
-    for delay in (0,) if path.endswith("prices/snapshot") else (0, 0.2, 0.5):
-        time.sleep(delay)
-        r = (
-            httpx.get(
+    is_snapshot = path.endswith("prices/snapshot")
+    delays = (0,) if is_snapshot else RETRY_DELAYS
+    timeout = 4 if is_snapshot else 15
+    last_reason = "同花顺数据暂不可用"
+    for attempt, delay in enumerate(delays):
+        if delay:
+            time.sleep(delay)
+        try:
+            resp = httpx.get(
                 "https://fuyao.aicubes.cn/api/" + path,
                 params=params,
                 headers={"X-api-key": key},
-                timeout=4,
+                timeout=timeout,
             )
-            .raise_for_status()
-            .json()
-        )
-        if r["code"] == 0:
-            return r["data"]
-        if r["code"] not in (4001, 5001, 5002, 5003):
+            if resp.status_code in (429, 502, 503, 504):
+                last_reason = f"同花顺接口限流或异常(HTTP {resp.status_code})"
+                if attempt < len(delays) - 1:
+                    continue
+                break
+            resp.raise_for_status()
+            r = resp.json()
+        except (httpx.TimeoutException, httpx.RequestError) as exc:
+            last_reason = f"同花顺网络异常({type(exc).__name__}): {exc}"
+            if attempt < len(delays) - 1:
+                continue
             break
-    raise ValueError("同花顺数据暂不可用")
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code if exc.response is not None else "unknown"
+            raise ValueError(
+                sanitize(f"同花顺HTTP错误({code}): {exc}", extra_secrets=[key])
+            ) from None
+        except Exception as exc:
+            raise ValueError(
+                sanitize(
+                    f"同花顺响应解析失败({type(exc).__name__}): {exc}",
+                    extra_secrets=[key],
+                )
+            ) from None
+
+        biz_code = r.get("code")
+        if biz_code == 0:
+            return r.get("data")
+        biz_msg = r.get("message", "")
+        last_reason = f"同花顺接口错误(code={biz_code}): {biz_msg}"
+        if biz_code not in (4001, 5001, 5002, 5003):
+            break
+    raise ValueError(sanitize(last_reason, extra_secrets=[key]))
 
 
 def items(path, **params):
-    return get(path, **params)["item"]
+    data = get(path, **params)
+    if not isinstance(data, dict):
+        return []
+    return data.get("item") or []
+
+
+def _finite_double_expr(col):
+    return f"CASE WHEN isfinite(CAST({col} AS DOUBLE)) THEN CAST({col} AS DOUBLE) END"
+
+
+def backfill_calendar_from_bars(m):
+    """Fill missing historical trading_calendar dates from daily_bars without overwriting official rows."""
+    bounds = m.execute(
+        "select min(trade_date), max(trade_date) from daily_bars"
+    ).fetchone()
+    if not bounds or bounds[0] is None or bounds[1] is None:
+        return
+    min_d, max_d = bounds[0], bounds[1]
+    m.execute(
+        "insert or ignore into trading_calendar(trade_date, is_open) "
+        "select distinct trade_date, true from daily_bars"
+    )
+    m.execute(
+        "insert or ignore into trading_calendar(trade_date, is_open) "
+        "select cast(d as date), false "
+        "from generate_series(?::date, ?::date, interval 1 day) t(d)",
+        [min_d, max_d],
+    )
 
 
 def ingest(m, path, action=False):
-    table, fields = (
-        (
-            "adjustment_factors",
-            "ex_date_ms,dividend_per_share,per_share_bonus,allotment_ratio,allotment_price",
-        )
-        if action
-        else (
-            "daily_bars",
-            "date_ms,open_price,high_price,low_price,close_price,volume,turnover",
-        )
-    )
-    col, values = fields.split(",", 1)
-    # Bound the conflict index and transient row materialization during the 10-year import.
-    first, last = m.execute(
-        f"select min({col}),max({col}) from read_parquet(?)", [path]
-    ).fetchone()
-    if first is None:
+    cols = {
+        r[0]: r[1]
+        for r in m.execute(
+            "describe select * from read_parquet(?)", [str(path)]
+        ).fetchall()
+    }
+    if not cols or "thscode" not in cols:
+        raise ValueError("Parquet 缺少 thscode 列")
+
+    if action:
+        if "ex_date_ms" in cols:
+            date_expr = f"cast(epoch_ms(cast(ex_date_ms as bigint) + {_SHANGHAI_OFFSET_MS}) as date)"
+            date_not_null = "ex_date_ms is not null"
+        elif "ex_date" in cols:
+            date_expr = "cast(ex_date as date)"
+            date_not_null = "ex_date is not null"
+        else:
+            raise ValueError("Parquet 缺少除权日期列")
+
+        def adj_expr(col):
+            return (
+                f"coalesce({_finite_double_expr(col)}, 0.0)" if col in cols else "0.0"
+            )
+
+        m.execute("begin transaction")
+        try:
+            m.execute("delete from adjustment_factors")
+            m.execute(
+                f"""insert or replace into adjustment_factors
+                select
+                    cast(thscode as varchar),
+                    {date_expr},
+                    {adj_expr("dividend_per_share")},
+                    {adj_expr("per_share_bonus")},
+                    {adj_expr("allotment_ratio")},
+                    {adj_expr("allotment_price")}
+                from read_parquet(?)
+                where thscode is not null and {date_not_null}""",
+                [str(path)],
+            )
+            m.execute("commit")
+        except Exception:
+            try:
+                m.execute("rollback")
+            except Exception:
+                pass
+            raise
         return
-    window = 90 * 86400000 if not action else last - first + 1
-    for start in range(first, last + 1, window):
-        m.execute(
-            f"""insert or replace into {table}
-            select thscode,cast(epoch_ms({col})+interval 8 hour as date),{values}
-            from read_parquet(?) where {col}>=? and {col}<?""",
-            [path, start, start + window],
+
+    if "date_ms" in cols:
+        date_expr = (
+            f"cast(epoch_ms(cast(date_ms as bigint) + {_SHANGHAI_OFFSET_MS}) as date)"
         )
+        date_not_null = "date_ms is not null"
+    elif "trade_date" in cols:
+        date_expr = "cast(trade_date as date)"
+        date_not_null = "trade_date is not null"
+    elif "date" in cols:
+        date_expr = "cast(date as date)"
+        date_not_null = "date is not null"
+    else:
+        raise ValueError("Parquet 缺少交易日期列")
+
+    open_col = "open_price" if "open_price" in cols else "open"
+    high_col = "high_price" if "high_price" in cols else "high"
+    low_col = "low_price" if "low_price" in cols else "low"
+    close_col = "close_price" if "close_price" in cols else "close"
+    for req_col in (open_col, high_col, low_col, close_col):
+        if req_col not in cols:
+            raise ValueError(f"Parquet 缺少价格列 {req_col}")
+
+    vol_expr = (
+        f"coalesce({_finite_double_expr('volume')}, 0.0)" if "volume" in cols else "0.0"
+    )
+    turn_expr = (
+        f"coalesce({_finite_double_expr('turnover')}, 0.0)"
+        if "turnover" in cols
+        else "0.0"
+    )
+    adjusted_filter = (
+        "and (adjusted = 'none' or adjusted is null)" if "adjusted" in cols else ""
+    )
+
+    m.execute(
+        f"""insert or replace into daily_bars
+        select
+            cast(thscode as varchar),
+            {date_expr},
+            cast({open_col} as double),
+            cast({high_col} as double),
+            cast({low_col} as double),
+            cast({close_col} as double),
+            {vol_expr},
+            {turn_expr}
+        from read_parquet(?)
+        where thscode is not null
+          and {date_not_null}
+          and {open_col} is not null
+          and {high_col} is not null
+          and {low_col} is not null
+          and {close_col} is not null
+          and isfinite(cast({open_col} as double))
+          and isfinite(cast({high_col} as double))
+          and isfinite(cast({low_col} as double))
+          and isfinite(cast({close_col} as double))
+          and cast({close_col} as double) > 0
+          {adjusted_filter}""",
+        [str(path)],
+    )
+    backfill_calendar_from_bars(m)
+
+
+def needs_full_daily_sync(m, day):
+    last = m.execute("select max(trade_date) from daily_bars").fetchone()[0]
+    if not last:
+        return True
+    adj_count = m.execute("select count(*) from adjustment_factors").fetchone()[0]
+    if adj_count == 0:
+        return True
+    target = date.fromisoformat(str(day))
+    last_d = last if isinstance(last, date) else date.fromisoformat(str(last))
+    if last_d >= target:
+        return False
+    open_gap = m.execute(
+        "select count(*) from trading_calendar where is_open and trade_date>? and trade_date<=?",
+        [last_d, target],
+    ).fetchone()[0]
+    if open_gap > 7:
+        return True
+    natural_gap = (target - last_d).days
+    if natural_gap > 11:
+        cal_min = m.execute("select min(trade_date) from trading_calendar").fetchone()[
+            0
+        ]
+        if cal_min is None or last_d < cal_min:
+            return True
+        cal_days = m.execute(
+            "select count(*) from trading_calendar where trade_date>? and trade_date<=?",
+            [last_d, target],
+        ).fetchone()[0]
+        if cal_days < natural_gap:
+            return True
+    return False
 
 
 def download(kind):
+    stage = (
+        "eod_sync:adjustment_factors"
+        if kind == "adjustment-factors"
+        else "eod_sync:daily_bars"
+    )
+    extra_secrets = []
+    tmp_path = None
     try:
-        url = get("dump/market-dumps/" + kind + "/download-url")["presigned_url"]
-        if not url.startswith("https://"):
-            raise ValueError
-        with tempfile.NamedTemporaryFile(suffix=".parquet") as f:
-            with httpx.stream("GET", url, timeout=60) as res:
+        payload = get("dump/market-dumps/" + kind + "/download-url") or {}
+        url = payload.get("presigned_url", "")
+        extra_secrets = _extract_url_secrets(url)
+        if not isinstance(url, str) or not url.startswith("https://"):
+            raise ValueError("无效的下载链接")
+        with tempfile.NamedTemporaryFile(suffix=".parquet", delete=False) as f:
+            tmp_path = Path(f.name)
+            with httpx.stream(
+                "GET",
+                url,
+                timeout=httpx.Timeout(connect=10.0, read=180.0, write=30.0, pool=10.0),
+            ) as res:
                 res.raise_for_status()
                 for chunk in res.iter_bytes():
                     f.write(chunk)
             f.flush()
-            with market() as m:
-                ingest(m, f.name, kind == "adjustment-factors")
-    except Exception:
-        raise ValueError("行情文件同步失败") from None
+        with market() as m:
+            ingest(m, str(tmp_path), kind == "adjustment-factors")
+    except StageError:
+        raise
+    except Exception as exc:
+        detail = sanitize(
+            f"行情文件同步失败({type(exc).__name__}): {exc}",
+            extra_secrets=extra_secrets,
+        )
+        _LOG.error("[%s] %s", stage, detail)
+        raise StageError(stage, detail) from None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def calendar():
     from pypinyin import Style, lazy_pinyin
 
-    days = [
-        date.fromisoformat(i["date"]) for i in items("a-share/calendar/trading-days")
-    ]
+    raw_days = items("a-share/calendar/trading-days")
+    days = []
+    for i in raw_days:
+        d = _parse_date(i.get("date"))
+        if d is None and i.get("date_ms") is not None:
+            d = dayof(i["date_ms"])
+        if d is not None:
+            days.append(d)
+
+    all_tickers = []
+    offset = 0
+    limit = 10000
+    for _ in range(10):
+        params = dict(asset_type="a-share", limit=limit)
+        if offset:
+            params["offset"] = offset
+        page = items("meta/tickers/list", **params)
+        if not page:
+            break
+        all_tickers.extend(page)
+        if len(page) < limit:
+            break
+        offset += limit
+
     with market() as m:
-        m.execute(
-            "insert or replace into trading_calendar select unnest(?::date[]),true",
-            [days],
-        )
-        m.execute(
-            "insert or ignore into trading_calendar select d,false from generate_series(?::date,?::date,interval 1 day) t(d)",
-            [min(days), max(days)],
-        )
+        if days:
+            m.execute(
+                "insert or replace into trading_calendar select unnest(?::date[]),true",
+                [days],
+            )
+            m.execute(
+                "insert or ignore into trading_calendar select d,false from generate_series(?::date,?::date,interval 1 day) t(d)",
+                [min(days), max(days)],
+            )
         records = []
-        for i in items("meta/tickers/list", asset_type="a-share", limit=10000):
-            code, name = i["ticker"], i["name"]
+        for i in all_tickers:
+            code = i.get("ticker")
+            name = i.get("name")
+            thscode = i.get("thscode")
+            if not code or not name or not thscode:
+                continue
             board = next(
                 (
                     b
@@ -120,25 +385,33 @@ def calendar():
                 None,
             )
             if board:
+                list_d = _parse_date(i.get("list_date"))
                 records.append(
                     [
-                        i["thscode"],
+                        thscode,
                         code,
                         name,
                         "".join(lazy_pinyin(name, style=Style.FIRST_LETTER)).upper(),
                         board,
-                        i.get("list_date") or None,
+                        list_d.isoformat() if list_d else None,
                         "ST" in name.upper(),
                         "退" in name,
                     ]
                 )
         if records:
             m.execute("begin")
-            m.executemany(
-                "insert or replace into dim_stocks values (?,?,?,?,?,?,?,?,current_timestamp)",
-                records,
-            )
-            m.execute("commit")
+            try:
+                m.executemany(
+                    "insert or replace into dim_stocks values (?,?,?,?,?,?,?,?,current_timestamp)",
+                    records,
+                )
+                m.execute("commit")
+            except Exception:
+                try:
+                    m.execute("rollback")
+                except Exception:
+                    pass
+                raise
 
 
 def ms(day):
@@ -149,21 +422,44 @@ def dayof(v):
     return datetime.fromtimestamp(v / 1000, TZ).date()
 
 
+def _notice_date(item):
+    d = _parse_date(item.get("date"))
+    if d is not None:
+        return d
+    raw_time = item.get("time")
+    if raw_time is not None:
+        try:
+            ts = float(raw_time)
+            if ts > 1e12:
+                ts /= 1000.0
+            return datetime.fromtimestamp(ts, TZ).date()
+        except (ValueError, TypeError, OSError):
+            return None
+    return None
+
+
 def notices(thscode, day):
     cursor = "0"
-    since = date.fromisoformat(day) - timedelta(days=90)
+    target_day = date.fromisoformat(day)
+    since = target_day - timedelta(days=90)
     output = []
-    while cursor:
-        r = get("news/notice/list", thscode=thscode, ctime=cursor, limit=100)
-        for i in r["items"]:
-            d = date.fromisoformat(i["date"][:10])
+    for _ in range(5):
+        if not cursor:
+            break
+        r = get("news/notice/list", thscode=thscode, ctime=cursor, limit=100) or {}
+        page = r.get("items") or []
+        for i in page:
+            d = _notice_date(i)
+            if d is None:
+                continue
             if d < since:
                 return output
-            if d <= date.fromisoformat(day):
+            if d <= target_day:
                 output.append(i)
-        if not r["items"] or cursor == r.get("next_ctime"):
+        next_cursor = r.get("next_ctime")
+        if not page or not next_cursor or cursor == next_cursor:
             break
-        cursor = r.get("next_ctime")
+        cursor = str(next_cursor)
     return output
 
 
@@ -174,15 +470,16 @@ def news(thscode):
         ("news/stock/timeline-list", dict(offset="first", size=10)),
     ]:
         try:
-            for i in get(path, thscode=thscode, **params)["items"]:
+            r = get(path, thscode=thscode, **params) or {}
+            for i in r.get("items") or []:
                 published = i.get("date")
-                if not published and i.get("publish_time_ms"):
+                if not published and isinstance(i.get("publish_time_ms"), (int, float)):
                     published = datetime.fromtimestamp(
                         i["publish_time_ms"] / 1000, TZ
                     ).isoformat()
                 if not published or not i.get("title"):
                     continue
-                title = re.sub(r"https?://\S+", "", i["title"])
+                title = re.sub(r"https?://\S+", "", str(i["title"]))
                 summary = i.get("summary")
                 output.append(
                     dict(
@@ -205,78 +502,183 @@ def news(thscode):
 
 
 def fundamentals(m, codes, day):
-    def fetch(group):
-        names = ",".join(group)
-        try:
-            values = {
-                i["thscode"]: i
-                for i in items("a-share/valuations/snapshot", thscodes=names)
-            }
-            financials = items(
-                "a-share/financials/income-statements-batch",
-                thscodes=names,
-                period="quarterly",
-                limit=2,
-            )
-        except Exception:
-            return []
-        result = []
-        for f in financials:
-            try:
-                code = f["thscode"]
-                latest = max(
-                    (x for x in f["item"] if x["report_date_ms"] < ms(day) + 86400000),
-                    key=lambda x: x["report_date_ms"],
-                )
-                titles = " ".join(n["title"] for n in notices(code, day))
-                v = values.get(code, {})
-                result.append(
-                    [
-                        code,
-                        v.get("pe_ttm"),
-                        v.get("pb_mrq"),
-                        None,
-                        latest["net_profit"],
-                        bool(re.search("预亏|预计亏损|首亏|续亏", titles)),
-                        bool(re.search("立案|违规减持|减持违规", titles)),
-                        "",
-                        day,
-                    ]
-                )
-            except Exception:
-                continue
-        return result
+    unique_codes = list(dict.fromkeys(c for c in codes if c))
+    if not unique_codes:
+        return
 
-    with ThreadPoolExecutor(4) as pool:
-        for group in pool.map(fetch, batched(codes, 10)):
-            if group:
-                m.executemany(
-                    "insert or replace into stock_fundamental_risks values (?,?,?,?,?,?,?,?,?)",
-                    group,
+    cutoff_ms = ms(day) + 86400000
+    values = {}
+    for group in batched(unique_codes, 100):
+        try:
+            for i in items("a-share/valuations/snapshot", thscodes=",".join(group)):
+                if i.get("thscode"):
+                    values[i["thscode"]] = i
+        except Exception as exc:
+            _LOG.warning(
+                "[funnel:fundamentals] 估值快照批查询降级: %s",
+                sanitize(f"{type(exc).__name__}: {exc}"),
+            )
+
+    profits = {}
+
+    def fetch_income_batch(group):
+        try:
+            return items(
+                "a-share/financials/income-statements-batch",
+                thscodes=",".join(group),
+                period="quarterly",
+                limit=4,
+            )
+        except Exception as exc:
+            _LOG.warning(
+                "[funnel:fundamentals] 利润表批查询降级: %s",
+                sanitize(f"{type(exc).__name__}: {exc}"),
+            )
+            return []
+
+    sem = threading.Semaphore(4)
+
+    def fetch_notice_one(code):
+        with sem:
+            try:
+                rows_notice = notices(code, day)
+                titles = " ".join(str(n.get("title") or "") for n in rows_notice)
+                return code, (
+                    bool(re.search("预亏|预计亏损|首亏|续亏", titles)),
+                    bool(re.search("立案|违规减持|减持违规", titles)),
                 )
+            except Exception as exc:
+                _LOG.warning(
+                    "[funnel:fundamentals] 个股公告查询降级 code=%s err=%s",
+                    code,
+                    sanitize(f"{type(exc).__name__}: {exc}"),
+                )
+                return code, None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for batch_items in pool.map(fetch_income_batch, batched(unique_codes, 10)):
+            for f in batch_items:
+                code = f.get("thscode")
+                if not code:
+                    continue
+                valid_reports = [
+                    x
+                    for x in (f.get("item") or [])
+                    if x.get("report_date_ms") is not None
+                    and x["report_date_ms"] < cutoff_ms
+                ]
+                if not valid_reports:
+                    profits[code] = None
+                    continue
+                latest = max(valid_reports, key=lambda x: x["report_date_ms"])
+                profits[code] = latest.get("net_profit")
+
+        notice_results = dict(pool.map(fetch_notice_one, unique_codes))
+
+    records = []
+    for code in unique_codes:
+        notice_flags = notice_results.get(code)
+        if notice_flags is None:
+            continue
+        has_loss_warning, has_regulatory_risk = notice_flags
+        v = values.get(code, {})
+        records.append(
+            [
+                code,
+                v.get("pe_ttm"),
+                v.get("pb_mrq"),
+                None,
+                profits.get(code),
+                has_loss_warning,
+                has_regulatory_risk,
+                "",
+                day,
+            ]
+        )
+
+    if records:
+        m.execute("begin")
+        try:
+            m.executemany(
+                "insert or replace into stock_fundamental_risks values (?,?,?,?,?,?,?,?,?)",
+                records,
+            )
+            m.execute("commit")
+        except Exception:
+            try:
+                m.execute("rollback")
+            except Exception:
+                pass
+            raise
 
 
 def indexes(m, day):
     catalog = BROAD.copy()
     for tag, kind in [("industry", "INDUSTRY"), ("cn_concept", "CONCEPT")]:
-        catalog.update(
-            {
-                i["thscode"]: (i["name"], kind)
-                for i in items(INDEX + "catalog/ths-index-list", tag=tag)
-            }
-        )
-    for group in batched(catalog, 10):
-        records = []
-        for series in items(
-            INDEX + "prices/historical-batch",
-            thscodes=",".join(group),
-            interval="1d",
-            start=ms(day) - 120 * 86400000,
-            end=ms(day),
-        ):
-            code = series["thscode"]
-            for i in series["item"]:
-                records.append(
+        try:
+            catalog.update(
+                {
+                    i["thscode"]: (i["name"], kind)
+                    for i in items(INDEX + "catalog/ths-index-list", tag=tag)
+                    if i.get("thscode") and i.get("name")
+                }
+            )
+        except Exception as exc:
+            _LOG.warning(
+                "[eod_sync:indexes] 拉取板块目录降级 tag=%s err=%s",
+                tag,
+                sanitize(f"{type(exc).__name__}: {exc}"),
+            )
+
+    existing = {
+        r[0]: (r[1], r[2])
+        for r in m.execute(
+            "select index_code, count(*), max(trade_date) from index_daily_bars where trade_date<=? group by 1",
+            [day],
+        ).fetchall()
+    }
+    target_d = date.fromisoformat(day)
+    end_ms = ms(day)
+
+    def window_start(group):
+        incremental = True
+        for code in group:
+            cnt, last_d = existing.get(code, (0, None))
+            if cnt < 25 or last_d is None or (target_d - last_d).days > 10:
+                incremental = False
+                break
+        lookback = 15 if incremental else 120
+        return end_ms - lookback * 86400000
+
+    broad_codes = list(BROAD)
+    other_codes = [c for c in catalog if c not in BROAD]
+
+    def fetch_group(group, strict=False):
+        try:
+            series_list = items(
+                INDEX + "prices/historical-batch",
+                thscodes=",".join(group),
+                interval="1d",
+                start=window_start(group),
+                end=end_ms,
+            )
+        except Exception as exc:
+            if strict:
+                raise
+            _LOG.warning(
+                "[eod_sync:indexes] 板块指数批量历史K线降级: %s",
+                sanitize(f"{type(exc).__name__}: {exc}"),
+            )
+            return []
+        batch_records = []
+        for series in series_list:
+            code = series.get("thscode")
+            if not code or code not in catalog:
+                continue
+            for i in series.get("item") or []:
+                if i.get("date_ms") is None or i.get("close_price") is None:
+                    continue
+                batch_records.append(
                     [
                         code,
                         *catalog[code],
@@ -294,13 +696,30 @@ def indexes(m, day):
                         ],
                     ]
                 )
-        if records:
-            m.execute("begin")
+        return batch_records
+
+    all_records = fetch_group(broad_codes, strict=True)
+    if other_codes:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for batch_records in pool.map(
+                lambda g: fetch_group(g, strict=False), batched(other_codes, 10)
+            ):
+                all_records.extend(batch_records)
+
+    if all_records:
+        m.execute("begin")
+        try:
             m.executemany(
                 "insert or replace into index_daily_bars values (?,?,?,?,?,?,?,?,?,?)",
-                records,
+                all_records,
             )
             m.execute("commit")
+        except Exception:
+            try:
+                m.execute("rollback")
+            except Exception:
+                pass
+            raise
 
 
 def leaders(m, day, hot, refresh=False):
@@ -325,15 +744,26 @@ def leaders(m, day, hot, refresh=False):
     for sector in ranks:
         code, name = sector["index_code"], sector["index_name"]
         if refresh:
-            stocks = [
-                i["thscode"]
-                for i in items(INDEX + "constituents/ths-stock-list", thscode=code)
-            ]
-            m.execute("delete from sector_constituents where sector_code=?", [code])
-            m.execute(
-                "insert or replace into sector_constituents select ?,?,unnest(?::varchar[]),?",
-                [code, name, stocks, day],
-            )
+            try:
+                stocks = [
+                    i["thscode"]
+                    for i in items(INDEX + "constituents/ths-stock-list", thscode=code)
+                    if i.get("thscode")
+                ]
+                if stocks:
+                    m.execute(
+                        "delete from sector_constituents where sector_code=?", [code]
+                    )
+                    m.execute(
+                        "insert or replace into sector_constituents select ?,?,unnest(?::varchar[]),?",
+                        [code, name, stocks, day],
+                    )
+            except Exception as exc:
+                _LOG.warning(
+                    "[eod_sync:indexes] 板块成分股同步降级 code=%s err=%s",
+                    code,
+                    sanitize(f"{type(exc).__name__}: {exc}"),
+                )
         members = {
             r[0]
             for r in m.execute(
@@ -356,45 +786,127 @@ def leaders(m, day, hot, refresh=False):
     return result
 
 
-def sync(day):
-    calendar()
+def sync_dumps(day):
+    try:
+        calendar()
+    except StageError:
+        raise
+    except Exception as exc:
+        raise StageError("eod_sync:calendar", f"{type(exc).__name__}: {exc}") from None
+
     with market() as m:
-        last = m.execute("select max(trade_date) from daily_bars").fetchone()[0]
-        full = (
-            not last
-            or m.execute(
-                "select count(*) from trading_calendar where is_open and trade_date>? and trade_date<=?",
-                [last, day],
-            ).fetchone()[0]
-            > 7
-        )
-    download("daily-k" if full else "daily-k-10d")
-    download("adjustment-factors")
-    up = get(SPECIAL + "limit-up-pool", size=200, date_ms=ms(day))
-    all_up = up["item"]
-    for page in range(2, up["pagination"]["pages"] + 1):
-        all_up += items(SPECIAL + "limit-up-pool", size=200, page=page, date_ms=ms(day))
-    down = get(SPECIAL + "limit-down-pool", date_ms=ms(day))["pagination"]["total"]
-    hot = {
-        i["thscode"]
-        for i in all_up + items(SPECIAL + "hot-stock-list", period="day", limit=100)
-    }
+        full = needs_full_daily_sync(m, day)
+
+    try:
+        download("daily-k" if full else "daily-k-10d")
+    except StageError:
+        raise
+    except Exception as exc:
+        raise StageError(
+            "eod_sync:daily_bars", f"{type(exc).__name__}: {exc}"
+        ) from None
+
+    try:
+        download("adjustment-factors")
+    except StageError:
+        raise
+    except Exception as exc:
+        raise StageError(
+            "eod_sync:adjustment_factors", f"{type(exc).__name__}: {exc}"
+        ) from None
+
     with market() as m:
-        indexes(m, day)
-        main = leaders(m, day, hot, True)
+        backfill_calendar_from_bars(m)
+
+
+def sync_extras(day):
+    try:
+        up = get(SPECIAL + "limit-up-pool", size=200, date_ms=ms(day)) or {}
+        all_up = list(up.get("item") or [])
+        pages = min(int((up.get("pagination") or {}).get("pages") or 1), 50)
+        for page in range(2, pages + 1):
+            all_up += items(
+                SPECIAL + "limit-up-pool", size=200, page=page, date_ms=ms(day)
+            )
+        down_resp = get(SPECIAL + "limit-down-pool", date_ms=ms(day)) or {}
+        down = int((down_resp.get("pagination") or {}).get("total") or 0)
+        hot_items = items(SPECIAL + "hot-stock-list", period="day", limit=100)
+        hot = {
+            i["thscode"]
+            for i in all_up + hot_items
+            if isinstance(i, dict) and i.get("thscode")
+        }
+    except StageError:
+        raise
+    except Exception as exc:
+        raise StageError(
+            "eod_sync:limit_pools", f"{type(exc).__name__}: {exc}"
+        ) from None
+
+    try:
+        with market() as m:
+            indexes(m, day)
+            main = leaders(m, day, hot, True)
+    except StageError:
+        raise
+    except Exception as exc:
+        raise StageError("eod_sync:indexes", f"{type(exc).__name__}: {exc}") from None
+
     return (
         main,
-        {i["thscode"] for i in all_up if i["continue_day_cnt"] >= 2},
+        {
+            i["thscode"]
+            for i in all_up
+            if i.get("thscode") and int(i.get("continue_day_cnt") or 0) >= 2
+        },
         (len(all_up), down),
     )
 
 
+def sync_with_fallback(day, allow_fallback=False):
+    sync_dumps(day)
+    effective_day = day
+    if allow_fallback:
+        with market() as m:
+            has_day = m.execute(
+                "select count(*) from daily_bars where trade_date=?", [day]
+            ).fetchone()[0]
+            if not has_day:
+                latest = m.execute(
+                    "select max(trade_date) from daily_bars where trade_date<=?", [day]
+                ).fetchone()[0]
+                if latest is not None:
+                    effective_day = str(latest)
+                    _LOG.info(
+                        "[eod_sync:daily_bars] 当日日K尚未就绪，回退交易日 %s -> %s",
+                        day,
+                        effective_day,
+                    )
+    main, streak, limits = sync_extras(effective_day)
+    return effective_day, main, streak, limits
+
+
+def sync(day):
+    sync_dumps(day)
+    return sync_extras(day)
+
+
+_DEFAULT_SYNC = sync
+
+
 def snapshot(codes):
-    return {
-        i["thscode"]: (money(i["last_price"]), money(i["price_change_ratio_pct"]))
-        for i in items("a-share/prices/snapshot", thscodes=",".join(codes))
-        if i.get("last_price") and D(str(i["last_price"])) > 0
-    }
+    unique_codes = list(dict.fromkeys(c for c in codes if c))
+    if not unique_codes:
+        return {}
+    result = {}
+    for group in batched(unique_codes, 100):
+        for i in items("a-share/prices/snapshot", thscodes=",".join(group)):
+            thscode = i.get("thscode")
+            last_price = i.get("last_price")
+            if thscode and last_price is not None and D(str(last_price)) > 0:
+                chg = i.get("price_change_ratio_pct")
+                result[thscode] = (money(last_price), money(0 if chg is None else chg))
+    return result
 
 
 def eastmoney(codes):

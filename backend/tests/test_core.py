@@ -186,7 +186,7 @@ def test_ac05(client, storage, monkeypatch):
         raise TimeoutError
 
     monkeypatch.setattr(config.httpx, "post", timeout)
-    run = funnel.begin({})
+    run = funnel.begin({"trade_date": DAY})
     funnel.execute(run, False)
     result = client.get(API + "/screener/runs/latest").json()["data"]
     assert result["status"] == "SUCCESS", result

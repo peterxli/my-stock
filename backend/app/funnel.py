@@ -2,23 +2,30 @@ import json
 import logging
 import threading
 import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, timedelta
+from itertools import batched
 
 from . import config, ledger, predict
+from . import db as db_mod
 from .adapters import ths
 from .db import (
+    TZ,
     D,
     Error,
+    StageError,
     boards,
     db,
     dto,
     dumps,
+    future_trading_days,
     insert,
     market,
     money,
     one,
     rows,
+    sanitize,
     settings,
     stamp,
     stock,
@@ -27,6 +34,50 @@ from .db import (
 )
 
 lock = threading.Lock()
+SHORTLIST_LIMIT = 60
+_LOG = logging.getLogger("my_stock")
+
+
+def resolve_trade_date(current=None):
+    """Resolve target closed A-share trading date using Asia/Shanghai clock.
+
+    On non-trading days or before 15:15 on a trading day, falls back to the
+    most recent closed trading day strictly earlier than today.
+    """
+    if current is None:
+        dt = db_mod.now()
+    elif current.tzinfo is None:
+        dt = current.replace(tzinfo=TZ)
+    else:
+        dt = current.astimezone(TZ)
+    d = dt.date()
+    day_str = d.isoformat()
+    with market() as m:
+        cal_count = m.execute("select count(*) from trading_calendar").fetchone()[0]
+    if cal_count == 0 and config.secret("ths_api_key"):
+        try:
+            ths.calendar()
+        except Exception:
+            pass
+    with market() as m:
+        row = one(m, "select is_open from trading_calendar where trade_date=?", day_str)
+        is_open_today = (
+            bool(row["is_open"]) if row else db_mod.calendar_fallback(day_str)
+        )
+        if is_open_today and (dt.hour, dt.minute) >= (15, 15):
+            return day_str
+        prev = m.execute(
+            "select max(trade_date) from trading_calendar where is_open and trade_date<?",
+            [day_str],
+        ).fetchone()[0]
+        if prev is not None and 0 < (d - prev).days <= 15:
+            return str(prev)
+    cur = d - timedelta(days=1)
+    for _ in range(30):
+        if db_mod.calendar_fallback(cur.isoformat()):
+            return cur.isoformat()
+        cur -= timedelta(days=1)
+    return (d - timedelta(days=1)).isoformat()
 
 
 def temperature(s, r):
@@ -231,6 +282,50 @@ def bars(m, code, day, n=120, adjust=False):
     return indicators(data, actions)[-n:]
 
 
+def _batch_bars(m, thscodes, day, n=120):
+    unique = list(dict.fromkeys(thscodes))
+    if not unique:
+        return {}
+    result = {}
+    for group in batched(unique, 64):
+        codes = list(group)
+        history = defaultdict(list)
+        actions = defaultdict(list)
+        for b in rows(
+            m,
+            """select thscode,trade_date as date,open,high,low,close,volume,turnover
+            from daily_bars where trade_date<=? and thscode in (select unnest(?::varchar[]))
+            qualify row_number() over(partition by thscode order by trade_date desc)<=?
+            order by thscode,trade_date""",
+            day,
+            codes,
+            n + 59,
+        ):
+            history[b.pop("thscode")].append(b)
+        min_date = min(
+            (seq[0]["date"] for seq in history.values() if seq),
+            default=None,
+        )
+        if min_date is not None:
+            for action in rows(
+                m,
+                "select * from adjustment_factors where ex_date between ? and ? and thscode in (select unnest(?::varchar[])) order by ex_date",
+                min_date,
+                day,
+                codes,
+            ):
+                actions[action["thscode"]].append(action)
+        for code in codes:
+            seq = history.get(code)
+            if seq:
+                first_date = seq[0]["date"]
+                rel_actions = [
+                    a for a in actions.get(code, []) if a["ex_date"] >= first_date
+                ]
+                result[code] = indicators(seq, rel_actions)[-n:]
+    return result
+
+
 def indicators(data, actions, latest_only=False):
     for j, b in enumerate(data):
         for a in actions:
@@ -335,7 +430,8 @@ def begin(r, trigger="MANUAL"):
         raise Error("run", "已有选股任务正在运行", "TASK_CONFLICT", 409)
     try:
         with db(True) as c:
-            day = r.get("trade_date") or today()
+            explicit = r.get("trade_date")
+            day = explicit or resolve_trade_date()
             if day > today():
                 raise Error("tradeDate", "不可晚于今日")
             insert(
@@ -357,19 +453,33 @@ def begin(r, trigger="MANUAL"):
         raise
 
 
-def execute(run, sync=True):
+def execute(run, sync=True, explicit_date=True):
     start = time.monotonic()
     try:
-        fields = screen(run["id"], run["tradeDate"], sync)
+        if explicit_date:
+            fields = screen(run["id"], run["tradeDate"], sync)
+        else:
+            fields = screen(run["id"], run["tradeDate"], sync, explicit_date=False)
+    except StageError as exc:
+        msg = f"[{exc.stage}] {sanitize(exc.detail)}"
+        _LOG.error(
+            "选股失败 run_id=%s trade_date=%s [%s] %s",
+            run["id"],
+            run["tradeDate"],
+            exc.stage,
+            sanitize(exc.detail),
+        )
+        fields = dict(status="FAILED", error_message=msg)
     except Exception as exc:
-        logging.getLogger("my_stock").error(
-            "选股失败 run_id=%s trade_date=%s exception=%s",
+        _LOG.error(
+            "选股失败 run_id=%s trade_date=%s stage=funnel:screen exception=%s",
             run["id"],
             run["tradeDate"],
             type(exc).__name__,
         )
         fields = dict(
-            status="FAILED", error_message="行情、配置或选股计算异常，请检查数据源"
+            status="FAILED",
+            error_message=f"[funnel:screen] 行情、配置或选股计算异常（{type(exc).__name__}）",
         )
     try:
         with db(True) as c:
@@ -386,7 +496,8 @@ def execute(run, sync=True):
         lock.release()
 
 
-def screen(i, day, sync):
+def screen(i, day, sync, explicit_date=True):
+    requested_day = day
     with db() as c:
         s = settings(c)
         cash = ledger.overview(c)["availableCash"]
@@ -396,8 +507,41 @@ def screen(i, day, sync):
             "select level from market_temperature_snapshots where trade_date=? and snapshot_phase='EOD'",
             day,
         ).get("level")
+
     if sync:
-        main, streak, limits = ths.sync(day)
+        if ths.sync is ths._DEFAULT_SYNC:
+            day, main, streak, limits = ths.sync_with_fallback(
+                day, allow_fallback=not explicit_date
+            )
+        else:
+            try:
+                main, streak, limits = ths.sync(day)
+            except StageError:
+                raise
+            except Exception as exc:
+                raise StageError(
+                    "eod_sync:daily_bars", f"{type(exc).__name__}: {exc}"
+                ) from None
+            if not explicit_date:
+                with market() as m:
+                    has_day = m.execute(
+                        "select count(*) from daily_bars where trade_date=?", [day]
+                    ).fetchone()[0]
+                    if not has_day:
+                        latest_bar_day = m.execute(
+                            "select max(trade_date) from daily_bars where trade_date<=?",
+                            [day],
+                        ).fetchone()[0]
+                        if latest_bar_day is not None:
+                            day = str(latest_bar_day)
+        if day != requested_day:
+            with db(True) as c:
+                update(c, "funnel_runs", dict(trade_date=day), "id=?", i)
+                level = one(
+                    c,
+                    "select level from market_temperature_snapshots where trade_date=? and snapshot_phase='EOD'",
+                    day,
+                ).get("level")
         with db(True) as c:
             insert(
                 c,
@@ -412,56 +556,151 @@ def screen(i, day, sync):
             )
         if day == today():
             from . import sentinel
-            from .db import now
 
-            if now().strftime("%H:%M") >= "15:15":
+            if db_mod.now().strftime("%H:%M") >= "15:15":
                 sentinel.settle_paper_close(day, force_refresh=True)
+    else:
+        if not explicit_date:
+            with market() as m:
+                has_day = m.execute(
+                    "select count(*) from daily_bars where trade_date=?", [day]
+                ).fetchone()[0]
+                if not has_day:
+                    latest_bar_day = m.execute(
+                        "select max(trade_date) from daily_bars where trade_date<=?",
+                        [day],
+                    ).fetchone()[0]
+                    if latest_bar_day is not None:
+                        day = str(latest_bar_day)
+            if day != requested_day:
+                with db(True) as c:
+                    update(c, "funnel_runs", dict(trade_date=day), "id=?", i)
+                    level = one(
+                        c,
+                        "select level from market_temperature_snapshots where trade_date=? and snapshot_phase='EOD'",
+                        day,
+                    ).get("level")
+
     with market() as m:
         if not sync:
             main, streak, limits = ths.leaders(m, day, set()), set(), None
         if temp := closing(m, s, day, limits):
             with db(True) as c:
                 level = save_temp(c, s, temp)
+
         universe_rows = universe(m, day)
+
+        # Stage 1: Local DuckDB static L1 + L2 wave-pattern pre-screen to converge shortlist.
+        static_passed_map = {}
+        bars_needed = []
+        for a in universe_rows:
+            code, th = a["code"], a["thscode"]
+            static_ok = all(t["passed"] for t in checks(a, s, day)[:4])
+            static_passed_map[code] = static_ok
+            if not a["latest"] or str(a["last_day"]) != day:
+                continue
+            if code in watch:
+                bars_needed.append(th)
+            elif static_ok and level != "RED" and th in main and th not in streak:
+                bars_needed.append(th)
+
+        bars_by_th = _batch_bars(m, bars_needed, day, 120)
+        kind_by_code = {}
+        l2_system = []
+        for a in universe_rows:
+            code, th = a["code"], a["thscode"]
+            b = bars_by_th.get(th)
+            if not b:
+                continue
+            kind = pattern(b, a["board"]) if th not in streak else None
+            kind_by_code[code] = kind
+            if (
+                static_passed_map.get(code)
+                and level != "RED"
+                and th in main
+                and kind in ("PULLBACK", "BREAKOUT")
+            ):
+                _, sector_score = main[th]
+                l2_system.append(
+                    (
+                        sector_score,
+                        1 if kind == "PULLBACK" else 0,
+                        D(str(a["liquidity"] or 0)),
+                        code,
+                    )
+                )
+
+        l2_system.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
+        shortlist_codes = {item[3] for item in l2_system[:SHORTLIST_LIMIT]} | set(watch)
+
+        # Stage 2: Remote fundamentals/notices ONLY for uncached shortlist stocks.
         if sync:
-            ths.fundamentals(
-                m,
-                [
-                    a["thscode"]
-                    for a in universe_rows
-                    if a["code"] in watch
-                    or all(t["passed"] for t in checks(a, s, day)[:4])
-                ],
-                day,
-            )
-            universe_rows = universe(m, day)
+            need_remote = [
+                a["thscode"]
+                for a in universe_rows
+                if a["code"] in shortlist_codes and str(a["risk_date"]) != day
+            ]
+            if need_remote:
+                try:
+                    ths.fundamentals(m, need_remote, day)
+                except StageError:
+                    raise
+                except Exception as exc:
+                    raise StageError(
+                        "funnel:fundamentals", f"{type(exc).__name__}: {exc}"
+                    ) from None
+                universe_rows = universe(m, day)
             for a in universe_rows:
-                if str(a["risk_date"]) != day:
+                if a["code"] in shortlist_codes and str(a["risk_date"]) != day:
                     a["latest_net_profit"] = a["has_regulatory_risk"] = None
-        dates = [
-            str(d[0])
-            for d in m.execute(
-                "select trade_date from trading_calendar where is_open and trade_date>? order by 1 limit ?",
-                [day, s["kronos_pred_days"]],
-            ).fetchall()
-        ]
+
+        # Stage 3: Kronos future dates (extrapolate weekdays if official calendar ends at today).
+        dates = future_trading_days(m, day, s["kronos_pred_days"])
+
         selected = []
         rejected = []
         passed = 0
         for a in universe_rows:
             code, th = a["code"], a["thscode"]
             rules = checks(a, s, day)
-            ok = all(t["passed"] for t in rules)
-            passed += ok
-            if not ok:
+            static_ok = all(t["passed"] for t in rules[:4])
+            if not static_ok:
+                ok = False
                 rejected.append((i, code, th, a["name"], a["board"], dumps(rules)))
+            elif code in shortlist_codes:
+                ok = all(t["passed"] for t in rules)
+                if not ok:
+                    rejected.append((i, code, th, a["name"], a["board"], dumps(rules)))
+            else:
+                explicit_fund_fail = (
+                    a["has_loss_warning"] is True
+                    or a["has_regulatory_risk"] is True
+                    or (
+                        a["latest_net_profit"] is not None
+                        and a["latest_net_profit"] < 0
+                    )
+                )
+                ok = not explicit_fund_fail
+                if not ok:
+                    rejected.append((i, code, th, a["name"], a["board"], dumps(rules)))
+            passed += int(ok)
+
+            if code not in shortlist_codes:
+                continue
             if (not ok or th not in main or level == "RED") and code not in watch:
                 continue
             if not a["latest"] or str(a["last_day"]) != day:
                 continue
-            b = bars(m, th, day, 120, True)
-            kind = pattern(b, a["board"]) if th not in streak else None
-            system = ok and th in main and kind in ("PULLBACK", "BREAKOUT")
+            b = bars_by_th.get(th) or bars(m, th, day, 120, True)
+            kind = kind_by_code.get(
+                code, pattern(b, a["board"]) if th not in streak else None
+            )
+            system = (
+                ok
+                and level != "RED"
+                and th in main
+                and kind in ("PULLBACK", "BREAKOUT")
+            )
             if not system and code not in watch:
                 continue
             sector, score = main.get(th, ("", 0))
@@ -483,6 +722,7 @@ def screen(i, day, sync):
                 l1_checks_json=dumps(rules),
             )
             selected.append((score, entry, b, ok and kind is not None, w))
+
     with db(True) as c:
         c.executemany("insert into funnel_l1_rejections values (?,?,?,?,?,?)", rejected)
     selected.sort(key=lambda v: -v[0])
@@ -574,13 +814,15 @@ def screen(i, day, sync):
     if any(e["kronos_status"] != "OK" for e in candidates):
         gaps.append("模型预测")
     if any(
-        a["latest_net_profit"] is None
+        a["code"] in shortlist_codes
+        and (a["latest_net_profit"] is None or a["has_regulatory_risk"] is None)
         and all(t["passed"] for t in checks(a, s, day)[:4])
         for a in universe_rows
     ):
         gaps.append("财报或风险公告")
     partial = bool(gaps)
     return dict(
+        trade_date=day,
         status="PARTIAL" if partial else "SUCCESS",
         temperature_level=level or "RED",
         n0_universe=len(universe_rows),
