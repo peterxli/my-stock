@@ -117,6 +117,10 @@ export const labels: Record<string, string> = {
   ALL: "全部",
   PROFIT: "盈利",
   LOSS: "亏损",
+  TAKE_PROFIT: "目标止盈",
+  OPS_QUOTES: "行情中断",
+  OPS_JOB_FAILED: "任务失败",
+  OPS_NAS_BACKUP_FAILED: "网络备份失败",
 };
 export function cn(k: string = ""): string {
   return Object.hasOwn(labels, k)

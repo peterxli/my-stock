@@ -8,7 +8,7 @@ import {
   webhookError,
   validUrl,
 } from "./rules";
-import { cn } from "./labels";
+import { cn, labels } from "./labels";
 import type { SettingsUpdateRequest as Form, SettingsDto } from "./contract";
 import State from "./State.vue";
 type Field = [keyof Form, string, number?, number?];
@@ -102,16 +102,46 @@ const jobNames: Record<string, string> = {
   sentinel_portfolio: "持仓巡检",
   sentinel_watch: "观察池巡检",
   brief_close: "收盘小结",
+  paper_close: "模拟仓收盘校准与净值",
   eod_sync: "日线同步",
   temperature_eod: "市场温度",
   funnel_eod: "盘后选股",
   brief_plan: "作战清单",
-  daily_backup: "每日备份",
+  daily_backup: "每日自动备份",
+  manual_backup: "手动执行备份",
+  sentinel_heartbeat: "盘中巡检心跳",
+  paper_pending: "模拟仓跌停待卖登记",
+  paper_reconcile: "模拟仓收盘校准与净值",
+  news_sync: "公告同步",
+  backtest_run: "历史回测",
 };
 function jobTitle(key: string) {
-  return (
-    jobNames[key.toLowerCase().replace(/^job_/, "")] ??
-    (/[一-龥]/.test(key) ? key : "系统任务")
+  const normalized = key.trim().toLowerCase().replace(/^job_/, "");
+  if (Object.hasOwn(jobNames, normalized)) return jobNames[normalized];
+  const heartbeat = normalized.match(/^sentinel_heartbeat_([a-z0-9.]+)$/);
+  if (heartbeat) return `盘中巡检心跳（${heartbeat[1].toUpperCase()}）`;
+  const pending = normalized.match(/^paper_pending_([a-z0-9.]+)$/);
+  if (pending) return `模拟仓跌停待卖登记（${pending[1].toUpperCase()}）`;
+  return /[\u4e00-\u9fa5]/.test(key) ? key : "系统任务";
+}
+const summaryEnums: Record<string, string> = Object.fromEntries(
+  Object.entries(labels).filter(
+    ([k]) =>
+      /^[A-Z][A-Z0-9_]{2,}$/.test(k) &&
+      !["LLM", "EOD", "ALL", "RED", "BLUE", "MAIN", "STAR", "BSE"].includes(k),
+  ),
+);
+const summaryEnumPattern = new RegExp(
+  `\\b(?:${Object.keys(summaryEnums)
+    .sort((a, b) => b.length - a.length)
+    .join("|")})\\b`,
+  "g",
+);
+function formatJobSummary(summary?: string | null) {
+  if (!summary) return "";
+  return summary.replace(
+    summaryEnumPattern,
+    (token) => summaryEnums[token] ?? token,
   );
 }
 const jobs = resource(() => api("listSystemJobs", { days: 7 })),
@@ -425,9 +455,9 @@ function restore() {
       {{ health.latestDailySyncAt ?? "暂无" }}
     </div>
     <p v-if="!jobs.data.value?.jobs.length">暂无任务记录</p>
-    <p class="line" v-for="j in jobs.data.value?.jobs">
+    <p class="line" v-for="j in jobs.data.value?.jobs" :key="j.id">
       {{ j.createdAt }} · {{ jobTitle(j.jobName) }} · {{ cn(j.status) }} ·
-      {{ j.durationMs }} 毫秒 · {{ j.summary }}
+      {{ j.durationMs }} 毫秒 · {{ formatJobSummary(j.summary) }}
       <small v-if="j.localPath">本地备份 · {{ j.localPath }}</small
       ><b v-if="j.nasStatus">NAS {{ cn(j.nasStatus) }}</b>
     </p>

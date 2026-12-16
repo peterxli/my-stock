@@ -505,10 +505,136 @@ it.each([
   expect(root.textContent).toContain("目录可写");
   click("立即执行一次备份");
   await flush();
-  expect(root.textContent).toContain(
-    "备份完成：本地已保存至 /fixture/local（NAS 同步：" + status + "）",
-  );
+  const expected =
+    "备份完成：本地已保存至 /fixture/local（NAS 同步：" + status + "）";
+  expect(root.textContent).toContain(expected);
+  expect(
+    Array.from(root.querySelectorAll('p[role="status"]')).map((p) =>
+      p.textContent?.trim(),
+    ),
+  ).toContain(expected);
   expect(
     fetch.mock.calls.filter(([url]) => url.endsWith("/system/jobs?days=7")),
   ).toHaveLength(2);
+});
+const health = {
+  status: "OK",
+  residentMemoryMb: 128,
+  kronosDevice: "mps",
+  launchdAutoStart: true,
+  quoteSourceState: "PRIMARY_THS",
+  latestDailySyncAt: "2026-12-16 16:00:00",
+  llmStatus: "OK",
+};
+it("任务日志表格全量映射 Phase 1 与 Phase 2 任务名且不回退系统任务", async () => {
+  const cases: [string, string][] = [
+    ["manual_backup", "手动执行备份"],
+    ["job_manual_backup", "手动执行备份"],
+    ["paper_close", "模拟仓收盘校准与净值"],
+    ["job_paper_close", "模拟仓收盘校准与净值"],
+    ["daily_backup", "每日自动备份"],
+    ["job_daily_backup", "每日自动备份"],
+    ["calendar_sync", "交易日历同步"],
+    ["job_ex_dividend_adjust", "除权折算"],
+    ["eod_sync", "日线同步"],
+    ["job_temperature_eod", "市场温度"],
+    ["funnel_eod", "盘后选股"],
+    ["job_brief_premarket", "盘前速览"],
+    ["brief_close", "收盘小结"],
+    ["job_brief_plan", "作战清单"],
+    ["sentinel_portfolio", "持仓巡检"],
+    ["job_sentinel_watch", "观察池巡检"],
+    ["sentinel_heartbeat_600519", "盘中巡检心跳（600519）"],
+    ["paper_pending_600519", "模拟仓跌停待卖登记（600519）"],
+  ];
+  await render(Settings, {
+    settings,
+    "system/jobs": {
+      health,
+      jobs: cases.map(([jobName], idx) => ({
+        id: idx + 1,
+        jobName,
+        status: "SUCCESS",
+        durationMs: 12,
+        summary: "任务完成",
+        createdAt: "2026-12-16 17:00:00",
+      })),
+    },
+  });
+  const lines = Array.from(root.querySelectorAll("section.panel p.line")).map(
+    (el) => el.textContent ?? "",
+  );
+  expect(lines).toHaveLength(cases.length);
+  cases.forEach(([jobName, title], idx) => {
+    expect(lines[idx]).toContain(title);
+    expect(lines[idx]).not.toContain("系统任务");
+    expect(lines[idx]).not.toContain(jobName);
+  });
+});
+it("任务日志摘要防御性转换英文枚举且不误伤小写文件路径", async () => {
+  const localPath = "/data/backups/stop_loss_20261216.sqlite";
+  await render(Settings, {
+    settings,
+    "system/jobs": {
+      health,
+      jobs: [
+        {
+          id: 101,
+          jobName: "paper_pending_600519",
+          status: "WARN",
+          durationMs: 0,
+          summary: "STOP_LOSS",
+          createdAt: "2026-12-16 14:30:00",
+        },
+        {
+          id: 102,
+          jobName: "job_paper_close",
+          status: "SUCCESS",
+          durationMs: 25,
+          summary:
+            "触发 TRAILING_STOP 与 TIME_STOP，已按 LIMIT_DOWN_NEXT_OPEN 处理；命中 TARGET_PROFIT / TAKE_PROFIT 及 LOW_BUY",
+          createdAt: "2026-12-16 15:15:00",
+        },
+        {
+          id: 103,
+          jobName: "job_manual_backup",
+          status: "WARN",
+          durationMs: 80,
+          summary: `状态 FAILED（NAS UNCONFIGURED），保存于 ${localPath}`,
+          localPath,
+          nasStatus: "UNCONFIGURED",
+          createdAt: "2026-12-16 17:05:00",
+        },
+      ],
+    },
+  });
+  const text = Array.from(root.querySelectorAll("section.panel p.line"))
+    .map((el) => el.textContent ?? "")
+    .join("\n");
+  for (const cnLabel of [
+    "铁律止损",
+    "移动止盈",
+    "时间止损",
+    "跌停顺延",
+    "目标止盈",
+    "低吸买点",
+    "失败",
+    "未配置",
+  ]) {
+    expect(text).toContain(cnLabel);
+  }
+  expect(text).toContain(localPath);
+  for (const rawEnum of [
+    "STOP_LOSS",
+    "TRAILING_STOP",
+    "TIME_STOP",
+    "TARGET_PROFIT",
+    "TAKE_PROFIT",
+    "LOW_BUY",
+    "LIMIT_DOWN_NEXT_OPEN",
+    "FAILED",
+    "UNCONFIGURED",
+  ]) {
+    expect(text).not.toContain(rawEnum);
+  }
 });
