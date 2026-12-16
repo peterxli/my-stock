@@ -89,17 +89,24 @@ def urls(s):
 
 
 def save(c, r):
+    global llm_ok
+    old = settings(c)
+    llm_key_changed = False
     for k in KEYS:
         v = r.pop(k + "_plain", None)
         if v == "__CLEAR__":
             c.execute("delete from encrypted_secrets where secret_key=?", (k.upper(),))
+            if k == "llm_api_key":
+                llm_key_changed = True
         elif v:
             mask = v[:4] + "****" + v[-4:] if len(v) > 8 else "****"
             c.execute(
                 "insert or replace into encrypted_secrets(secret_key,ciphertext,masked_preview) values(?,?,?)",
                 (k.upper(), cipher().encrypt(v.encode()).decode(), mask),
             )
-    s = settings(c) | r
+            if k == "llm_api_key":
+                llm_key_changed = True
+    s = old | r
     if not boards(s):
         raise Error("boardMainEnabled", "请至少保留开启一个 A 股板块")
     urls(s)
@@ -149,6 +156,12 @@ def save(c, r):
         if D(s[a]) > D(s[b]):
             raise Error(camel(a), "下限不可超过上限")
     update(c, "system_settings", r | dict(updated_at=stamp()))
+    if (
+        llm_key_changed
+        or s["llm_base_url"] != old["llm_base_url"]
+        or s["llm_model_name"] != old["llm_model_name"]
+    ):
+        llm_ok = None
     return public(c)
 
 
@@ -187,33 +200,103 @@ def ding(s, title, text):
     return res.raise_for_status().json().get("errcode") == 0
 
 
-llm_ok = False
+llm_ok: bool | None = None
+_JSON_FENCE_RE = re.compile(r"```(?:json|JSON)?\s*(.*?)\s*```", re.DOTALL)
+
+
+def extract_json_object(text):
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("empty json text")
+    cleaned = text.strip()
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+    else:
+        if isinstance(parsed, dict):
+            return parsed
+        raise ValueError("expected json object")
+    for block in _JSON_FENCE_RE.findall(cleaned):
+        try:
+            parsed = json.loads(block)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    n = len(cleaned)
+    i = 0
+    while i < n:
+        start = cleaned.find("{", i)
+        if start == -1:
+            break
+        depth = 0
+        in_string = False
+        escape = False
+        for j in range(start, n):
+            ch = cleaned[j]
+            if in_string:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+            elif ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        parsed = json.loads(cleaned[start : j + 1])
+                    except json.JSONDecodeError:
+                        break
+                    if isinstance(parsed, dict):
+                        return parsed
+                    break
+        i = start + 1
+    raise ValueError("no valid json object found")
 
 
 def llm(s, prompt):
     global llm_ok
-    llm_ok = False
-    if not s["llm_base_url"] or not s["llm_model_name"]:
-        raise ValueError
-    key = token(s, "llm_api_key")
-    r = httpx.post(
-        s["llm_base_url"].rstrip("/") + "/chat/completions",
-        headers={"Authorization": "Bearer " + key} if key else {},
-        json=dict(
+    try:
+        if not s["llm_base_url"] or not s["llm_model_name"]:
+            raise ValueError
+        key = token(s, "llm_api_key")
+        headers = {"Authorization": "Bearer " + key} if key else {}
+        payload = dict(
             model=s["llm_model_name"], messages=[dict(role="user", content=prompt)]
-        ),
-        timeout=min(s["llm_timeout_sec"], 20),
-    )
-    answer = r.raise_for_status().json()["choices"][0]["message"]["content"]
-    if not answer or key and key in answer:
-        raise ValueError
-    llm_ok = True
-    return answer
+        )
+        timeout = min(s["llm_timeout_sec"], 20)
+        base = s["llm_base_url"].rstrip("/")
+        r = httpx.post(
+            base + "/chat/completions",
+            headers=headers,
+            json=payload,
+            timeout=timeout,
+        )
+        if r.status_code == 404 and not base.endswith("/v1"):
+            r = httpx.post(
+                base + "/v1/chat/completions",
+                headers=headers,
+                json=payload,
+                timeout=timeout,
+            )
+        answer = r.raise_for_status().json()["choices"][0]["message"]["content"]
+        if not answer or (key and key in answer):
+            raise ValueError
+        llm_ok = True
+        return answer
+    except Exception:
+        llm_ok = False
+        raise
 
 
 def summary(s, item):
     try:
-        result = json.loads(
+        result = extract_json_object(
             llm(
                 s,
                 "用三句中文大白话点评，仅返回JSON字段 why_focus,risk_tips,tomorrow_plan。"

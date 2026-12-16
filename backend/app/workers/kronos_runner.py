@@ -8,8 +8,36 @@ import resource
 import sys
 import time
 
+HF_MIRROR = "https://hf-mirror.com"
+
+
+def _is_offline():
+    if os.getenv("MY_STOCK_HF_OFFLINE", "").strip().lower() in ("1", "true", "yes"):
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        return True
+    return os.getenv("HF_HUB_OFFLINE", "").strip() == "1"
+
+
+def _load_pretrained(cls, repo_id):
+    offline = _is_offline()
+    try:
+        return cls.from_pretrained(repo_id)
+    except Exception:
+        endpoint = os.getenv("HF_ENDPOINT", "").strip().rstrip("/").lower()
+        if offline or endpoint == HF_MIRROR:
+            raise
+        os.environ["HF_ENDPOINT"] = HF_MIRROR
+        try:
+            import huggingface_hub.constants as hf_constants
+
+            hf_constants.ENDPOINT = HF_MIRROR
+        except ImportError:
+            pass
+        return cls.from_pretrained(repo_id)
+
 
 def predict(request):
+    _is_offline()
     sys.path.insert(0, request["vendor"])
     import numpy as np
     import pandas as pd
@@ -17,10 +45,11 @@ def predict(request):
     from model import Kronos, KronosPredictor, KronosTokenizer
 
     tier = request["tier"]
-    tokenizer = KronosTokenizer.from_pretrained(
-        "NeoQuasar/Kronos-Tokenizer-" + ("2k" if tier == "mini" else "base")
+    tokenizer = _load_pretrained(
+        KronosTokenizer,
+        "NeoQuasar/Kronos-Tokenizer-" + ("2k" if tier == "mini" else "base"),
     )
-    model = Kronos.from_pretrained("NeoQuasar/Kronos-" + tier)
+    model = _load_pretrained(Kronos, "NeoQuasar/Kronos-" + tier)
     use_mps = torch.backends.mps.is_available()
     if use_mps:
         torch.mps.set_per_process_memory_fraction(
@@ -85,7 +114,7 @@ def predict(request):
 
 
 if __name__ == "__main__":
-    os.environ["HF_HUB_OFFLINE"] = "1"
+    _is_offline()
     request = json.load(sys.stdin)
     with contextlib.redirect_stdout(sys.stderr):
         try:

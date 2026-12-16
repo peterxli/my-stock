@@ -10,11 +10,34 @@ import psutil
 from .adapters.vendor_resolver import resolve
 from .db import dumps
 
+DEFAULT_TIMEOUT_SEC = 360
+DEFAULT_MAX_BYTES = 1500000000
+
+
+def _timeout_sec():
+    try:
+        value = float(
+            os.getenv("MY_STOCK_KRONOS_TIMEOUT_SEC", str(DEFAULT_TIMEOUT_SEC))
+        )
+        return value if value > 0 else float(DEFAULT_TIMEOUT_SEC)
+    except ValueError:
+        return float(DEFAULT_TIMEOUT_SEC)
+
+
+def _max_bytes():
+    try:
+        value = int(os.getenv("MY_STOCK_KRONOS_MAX_BYTES", str(DEFAULT_MAX_BYTES)))
+        return value if value > 0 else DEFAULT_MAX_BYTES
+    except ValueError:
+        return DEFAULT_MAX_BYTES
+
 
 def run(stocks, tier, paths=None):
     if not stocks:
         return {}
     try:
+        timeout_sec = _timeout_sec()
+        max_bytes = _max_bytes()
         req = dict(
             stocks=stocks,
             tier=tier,
@@ -31,18 +54,18 @@ def run(stocks, tier, paths=None):
                 stderr=subprocess.DEVNULL,
             ) as child:
                 monitor = psutil.Process(child.pid)
-                deadline = time.monotonic() + 260
+                deadline = time.monotonic() + timeout_sec
                 while child.poll() is None:
                     try:
                         rss = monitor.memory_info().rss
                     except psutil.NoSuchProcess:
                         break
-                    if time.monotonic() > deadline or rss > 1500000000:
+                    if time.monotonic() > deadline or rss > max_bytes:
                         child.kill()
                         return {}
                     time.sleep(0.05)
             dest.seek(0)
             r = json.load(dest)
-            return r["results"] if r["peakBytes"] <= 1500000000 else {}
+            return r["results"] if r["peakBytes"] <= max_bytes else {}
     except Exception:
         return {}
