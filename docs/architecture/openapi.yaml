@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: 个人 A 股智能盯盘与波段决策平台 (my_stock) REST API
-  version: 1.0.0
+  version: 1.0.2
   description: |
     唯一事实来源（SSOT）。严格对齐 PRD V1.2 五大一级菜单：
     1. 今日作战台（Dashboard）
@@ -76,15 +76,15 @@ paths:
   /screener/runs/latest:
     get:
       tags: [Screener]
-      summary: 获取最近一次盘后四层漏斗统计与生效板块
+      summary: 获取最近一次盘后四层漏斗统计与生效板块（冷启动尚无运行记录时 data 为 null）
       operationId: getLatestFunnelRun
       responses:
         '200':
-          description: 漏斗统计
+          description: 漏斗统计（无记录时 data=null）
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/FunnelRunApiResponse'
+                $ref: '#/components/schemas/LatestFunnelRunApiResponse'
 
   /screener/runs/trigger:
     post:
@@ -1236,7 +1236,11 @@ components:
       type: object
       required: [temperature, sentinel, positions, topCandidates, nearMissCount, candidateEmptyReason]
       properties:
-        temperature: { $ref: '#/components/schemas/TemperatureDto' }
+        temperature:
+          description: 冷启动尚无行情温度快照时为 null（内部买点门禁按暂停处理，前端展示待同步引导）
+          anyOf:
+            - $ref: '#/components/schemas/TemperatureDto'
+            - type: 'null'
         sentinel: { $ref: '#/components/schemas/SentinelStatusDto' }
         positions:
           type: array
@@ -1313,6 +1317,19 @@ components:
         message: { type: string }
         requestId: { type: string }
         data: { $ref: '#/components/schemas/FunnelRunDto' }
+
+    LatestFunnelRunApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data:
+          description: 冷启动尚无历史选股记录时返回 null
+          anyOf:
+            - $ref: '#/components/schemas/FunnelRunDto'
+            - type: 'null'
 
     CandidatePageDto:
       type: object
@@ -1618,7 +1635,10 @@ components:
         totalUnrealizedPnlPct: { type: string }
         totalRealizedNetPnl: { type: string }
         positionRatioPct: { type: string }
-        suggestedPosMaxPct: { type: integer }
+        suggestedPosMaxPct:
+          type: integer
+          nullable: true
+          description: 冷启动无大盘温度快照时为 null，此时 overPositionWarning 恒为 false，前端上限展示「—」
         overPositionWarning: { type: boolean }
         positions:
           type: array
@@ -2021,7 +2041,9 @@ components:
 
     SettingsUpdateRequest:
       type: object
-      description: 仅提交需要更新的字段；密钥字段（thsApiKeyPlain / llmApiKeyPlain / dingtalkSecretPlain）留空或不传时保留已有密文，传 "__CLEAR__" 清空
+      description: |
+        仅提交需要更新的字段；密钥字段（thsApiKeyPlain / llmApiKeyPlain / dingtalkSecretPlain）留空或不传时保留已有密文，传 "__CLEAR__" 清空。
+        简报开关与钉钉 Webhook 校验：默认冷启动三项简报开关均为 false；更新后任一简报开关最终为 true 时，最终生效的 dingtalkWebhookUrl 必须为合法 https:// 地址，否则 400 VALIDATION_ERROR；允许同一事务内清空 dingtalkWebhookUrl 并关闭全部简报开关；reset-thresholds 绝不改动密钥、本金、板块、Webhook 与简报开关。
       properties:
         totalCapital: { type: string }
         maxSinglePositionPct: { type: string }
