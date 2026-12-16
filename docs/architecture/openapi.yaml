@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: 个人 A 股智能盯盘与波段决策平台 (my_stock) REST API
-  version: 1.0.1
+  version: 1.0.2
   description: |
     唯一事实来源（SSOT）。严格对齐 PRD V1.2 五大一级菜单：
     1. 今日作战台（Dashboard）
@@ -1635,7 +1635,10 @@ components:
         totalUnrealizedPnlPct: { type: string }
         totalRealizedNetPnl: { type: string }
         positionRatioPct: { type: string }
-        suggestedPosMaxPct: { type: integer }
+        suggestedPosMaxPct:
+          type: integer
+          nullable: true
+          description: 冷启动无大盘温度快照时为 null，此时 overPositionWarning 恒为 false，前端上限展示「—」
         overPositionWarning: { type: boolean }
         positions:
           type: array
