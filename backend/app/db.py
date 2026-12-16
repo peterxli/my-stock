@@ -187,23 +187,37 @@ def calendar_fallback(day):
         return d.weekday() < 5
 
 
+_URL_USERINFO_RE = re.compile(r"(https?://)[^/\s'\"<>?#@]+@")
 _URL_QUERY_RE = re.compile(r"(https?://[^\s'\"<>?]+)\?[^\s'\"<>]+")
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(['\"]?authorization['\"]?\s*[:=]\s*)"
+    r"(?:"
+    r"\"(?:\\.|[^\"])*\""
+    r"|'(?:\\.|[^'])*'"
+    r"|(?:digest|aws4-hmac-sha256)\s+(?:[\w.-]+\s*=\s*(?:\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'|[^\s,;'\")}\]<>]+)"
+    r"(?:\s*,\s*[\w.-]+\s*=\s*(?:\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'|[^\s,;'\")}\]<>]+))*|[^\s,;'\")}\]<>]+)"
+    r"|(?:bearer|basic|api[_-]?key|token)\s+(?:\[REDACTED\]|[^\s,;'\")}\]&<>]+)"
+    r"|(?:\[REDACTED\]|[^\s,;'\")}\]&<>]+)"
+    r")"
+)
 _BEARER_RE = re.compile(r"(?i)\b(bearer)\s+(?:\[REDACTED\]|[^\s,;'\")}\]<>]+)")
 _KV_SECRET_RE = re.compile(
     r"(?i)(['\"]?(?:x-api-key|api[_-]?key|authorization|access[_-]?token|token|secret|"
     r"presigned_url|x-amz-signature|x-amz-credential|x-amz-security-token|"
-    r"signature|sig)['\"]?\s*[:=]\s*)(?:\[REDACTED\]|\"[^\"]*\"|'[^']*'|[^\s,;'\")}\]&<>]+)"
+    r"signature|sig)['\"]?\s*[:=]\s*)(?:\[REDACTED\]|\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'|[^\s,;'\")}\]&<>]+)"
 )
 _AKIA_RE = re.compile(r"\bAKIA[0-9A-Z]{8,}\b")
 
 
 def sanitize(text, extra_secrets=()):
-    """Redact API keys, auth headers, tokens, and presigned S3 query strings."""
+    """Redact API keys, auth headers, tokens, URL userinfo, and presigned S3 query strings."""
     s = "" if text is None else str(text)
     for sec in extra_secrets or ():
         if sec and isinstance(sec, str) and len(sec) >= 4:
             s = s.replace(sec, "[REDACTED]")
+    s = _URL_USERINFO_RE.sub(r"\1[REDACTED]@", s)
     s = _URL_QUERY_RE.sub(r"\1?[REDACTED]", s)
+    s = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", s)
     s = _BEARER_RE.sub(r"\1 [REDACTED]", s)
     s = _KV_SECRET_RE.sub(r"\1[REDACTED]", s)
     s = _AKIA_RE.sub("[REDACTED]", s)

@@ -429,11 +429,11 @@ def begin(r, trigger="MANUAL"):
     if not lock.acquire(False):
         raise Error("run", "已有选股任务正在运行", "TASK_CONFLICT", 409)
     try:
+        explicit = r.get("trade_date")
+        day = explicit or resolve_trade_date()
+        if day > today():
+            raise Error("tradeDate", "不可晚于今日")
         with db(True) as c:
-            explicit = r.get("trade_date")
-            day = explicit or resolve_trade_date()
-            if day > today():
-                raise Error("tradeDate", "不可晚于今日")
             insert(
                 c,
                 "funnel_runs",
@@ -634,6 +634,7 @@ def screen(i, day, sync, explicit_date=True):
         shortlist_codes = {item[3] for item in l2_system[:SHORTLIST_LIMIT]} | set(watch)
 
         # Stage 2: Remote fundamentals/notices ONLY for uncached shortlist stocks.
+        remote_fund_failed = set()
         if sync:
             need_remote = [
                 a["thscode"]
@@ -642,7 +643,9 @@ def screen(i, day, sync, explicit_date=True):
             ]
             if need_remote:
                 try:
-                    ths.fundamentals(m, need_remote, day)
+                    failed = ths.fundamentals(m, need_remote, day)
+                    if isinstance(failed, (set, list, tuple)):
+                        remote_fund_failed.update(failed)
                 except StageError:
                     raise
                 except Exception as exc:
@@ -815,7 +818,11 @@ def screen(i, day, sync, explicit_date=True):
         gaps.append("模型预测")
     if any(
         a["code"] in shortlist_codes
-        and (a["latest_net_profit"] is None or a["has_regulatory_risk"] is None)
+        and (
+            str(a["risk_date"]) != day
+            or a["has_regulatory_risk"] is None
+            or a["thscode"] in remote_fund_failed
+        )
         and all(t["passed"] for t in checks(a, s, day)[:4])
         for a in universe_rows
     ):

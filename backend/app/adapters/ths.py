@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from itertools import batched
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 
@@ -28,9 +28,15 @@ def _extract_url_secrets(url):
     secrets = [url]
     try:
         parsed = urlsplit(url)
+        for part in (parsed.username, parsed.password):
+            if not part:
+                continue
+            for candidate in (part, unquote(part)):
+                if candidate and candidate not in secrets:
+                    secrets.append(candidate)
         for values in parse_qs(parsed.query).values():
             for v in values:
-                if v and len(v) >= 4:
+                if v and len(v) >= 4 and v not in secrets:
                     secrets.append(v)
     except Exception:
         pass
@@ -120,6 +126,13 @@ def _finite_double_expr(col):
     return f"CASE WHEN isfinite(CAST({col} AS DOUBLE)) THEN CAST({col} AS DOUBLE) END"
 
 
+def _date_column_expr(col, col_type):
+    t = str(col_type or "").upper()
+    if "TIME ZONE" in t or "TIMESTAMPTZ" in t:
+        return f"cast({col} at time zone 'Asia/Shanghai' as date)"
+    return f"cast({col} as date)"
+
+
 def backfill_calendar_from_bars(m):
     """Fill missing historical trading_calendar dates from daily_bars without overwriting official rows."""
     bounds = m.execute(
@@ -155,7 +168,7 @@ def ingest(m, path, action=False):
             date_expr = f"cast(epoch_ms(cast(ex_date_ms as bigint) + {_SHANGHAI_OFFSET_MS}) as date)"
             date_not_null = "ex_date_ms is not null"
         elif "ex_date" in cols:
-            date_expr = "cast(ex_date as date)"
+            date_expr = _date_column_expr("ex_date", cols["ex_date"])
             date_not_null = "ex_date is not null"
         else:
             raise ValueError("Parquet 缺少除权日期列")
@@ -196,11 +209,14 @@ def ingest(m, path, action=False):
         )
         date_not_null = "date_ms is not null"
     elif "trade_date" in cols:
-        date_expr = "cast(trade_date as date)"
+        date_expr = _date_column_expr("trade_date", cols["trade_date"])
         date_not_null = "trade_date is not null"
     elif "date" in cols:
-        date_expr = "cast(date as date)"
+        date_expr = _date_column_expr("date", cols["date"])
         date_not_null = "date is not null"
+    elif "time" in cols:
+        date_expr = _date_column_expr("time", cols["time"])
+        date_not_null = "time is not null"
     else:
         raise ValueError("Parquet 缺少交易日期列")
 
@@ -246,6 +262,9 @@ def ingest(m, path, action=False):
           and isfinite(cast({high_col} as double))
           and isfinite(cast({low_col} as double))
           and isfinite(cast({close_col} as double))
+          and cast({open_col} as double) > 0
+          and cast({high_col} as double) > 0
+          and cast({low_col} as double) > 0
           and cast({close_col} as double) > 0
           {adjusted_filter}""",
         [str(path)],
@@ -254,8 +273,10 @@ def ingest(m, path, action=False):
 
 
 def needs_full_daily_sync(m, day):
-    last = m.execute("select max(trade_date) from daily_bars").fetchone()[0]
-    if not last:
+    last, distinct_days = m.execute(
+        "select max(trade_date), count(distinct trade_date) from daily_bars"
+    ).fetchone()
+    if not last or distinct_days < 250:
         return True
     adj_count = m.execute("select count(*) from adjustment_factors").fetchone()[0]
     if adj_count == 0:
@@ -504,16 +525,18 @@ def news(thscode):
 def fundamentals(m, codes, day):
     unique_codes = list(dict.fromkeys(c for c in codes if c))
     if not unique_codes:
-        return
+        return set()
 
     cutoff_ms = ms(day) + 86400000
     values = {}
+    failed_codes = set()
     for group in batched(unique_codes, 100):
         try:
             for i in items("a-share/valuations/snapshot", thscodes=",".join(group)):
                 if i.get("thscode"):
                     values[i["thscode"]] = i
         except Exception as exc:
+            failed_codes.update(group)
             _LOG.warning(
                 "[funnel:fundamentals] 估值快照批查询降级: %s",
                 sanitize(f"{type(exc).__name__}: {exc}"),
@@ -523,18 +546,22 @@ def fundamentals(m, codes, day):
 
     def fetch_income_batch(group):
         try:
-            return items(
-                "a-share/financials/income-statements-batch",
-                thscodes=",".join(group),
-                period="quarterly",
-                limit=4,
+            return (
+                True,
+                group,
+                items(
+                    "a-share/financials/income-statements-batch",
+                    thscodes=",".join(group),
+                    period="quarterly",
+                    limit=4,
+                ),
             )
         except Exception as exc:
             _LOG.warning(
                 "[funnel:fundamentals] 利润表批查询降级: %s",
                 sanitize(f"{type(exc).__name__}: {exc}"),
             )
-            return []
+            return False, group, []
 
     sem = threading.Semaphore(4)
 
@@ -556,7 +583,12 @@ def fundamentals(m, codes, day):
                 return code, None
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        for batch_items in pool.map(fetch_income_batch, batched(unique_codes, 10)):
+        for ok, group, batch_items in pool.map(
+            fetch_income_batch, batched(unique_codes, 10)
+        ):
+            if not ok:
+                failed_codes.update(group)
+                continue
             for f in batch_items:
                 code = f.get("thscode")
                 if not code:
@@ -579,6 +611,9 @@ def fundamentals(m, codes, day):
     for code in unique_codes:
         notice_flags = notice_results.get(code)
         if notice_flags is None:
+            failed_codes.add(code)
+            continue
+        if code in failed_codes:
             continue
         has_loss_warning, has_regulatory_risk = notice_flags
         v = values.get(code, {})
@@ -610,6 +645,7 @@ def fundamentals(m, codes, day):
             except Exception:
                 pass
             raise
+    return failed_codes
 
 
 def indexes(m, day):

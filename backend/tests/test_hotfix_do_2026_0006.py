@@ -190,17 +190,47 @@ def test_incomplete_db_auto_recovery(storage, monkeypatch):
     ths.sync_dumps(DAY)
     assert downloaded == ["daily-k", "adjustment-factors"]
 
-    # Case 4: daily_bars only 1 trading day behind AND adjustment_factors populated -> incremental 10d.
+    # Case 4: daily_bars has >= 250 trading days, only 1 trading day behind AND adjustment_factors populated -> incremental 10d.
     downloaded.clear()
     with db.market() as m:
         m.execute("delete from daily_bars")
         m.execute(
-            "insert into daily_bars values ('600519.SH', ?, 10, 11, 9, 10, 100, 1000)",
+            "insert into daily_bars select '600519.SH', trade_date, 10, 11, 9, 10, 100, 1000 "
+            "from trading_calendar where is_open and trade_date <= ?",
             [PREV],
+        )
+        assert (
+            m.execute("select count(distinct trade_date) from daily_bars").fetchone()[0]
+            >= 250
         )
         assert ths.needs_full_daily_sync(m, DAY) is False
     ths.sync_dumps(DAY)
     assert downloaded == ["daily-k-10d", "adjustment-factors"]
+
+    # Case 5 (m-01): daily_bars only has ~10 trading days (e.g. only daily-k-10d ever synced)
+    # even with populated adjustment_factors -> must trigger full daily-k backfill.
+    downloaded.clear()
+    with db.market() as m:
+        m.execute("delete from daily_bars")
+        m.execute(
+            "insert into daily_bars select '600519.SH', trade_date, 10, 11, 9, 10, 100, 1000 "
+            "from (select trade_date from trading_calendar where is_open and trade_date <= ? "
+            "order by trade_date desc limit 10)",
+            [PREV],
+        )
+        assert (
+            m.execute("select count(distinct trade_date) from daily_bars").fetchone()[0]
+            == 10
+        )
+        assert ths.needs_full_daily_sync(m, DAY) is True
+        # Even if latest date already equals DAY, < 250 distinct trading days still requires full sync.
+        m.execute(
+            "insert into daily_bars values ('600519.SH', ?, 10, 11, 9, 10, 100, 1000)",
+            [DAY],
+        )
+        assert ths.needs_full_daily_sync(m, DAY) is True
+    ths.sync_dumps(DAY)
+    assert downloaded == ["daily-k", "adjustment-factors"]
 
 
 def test_trade_date_resolution_midnight_premarket_weekend(client, monkeypatch):
@@ -743,3 +773,394 @@ def test_error_observability_and_secret_redaction(client, monkeypatch, caplog):
         "X-Amz-Credential",
     ):
         assert secret_val not in combined
+
+
+def test_m01_sanitize_userinfo_auth_schemes_and_url_secrets():
+    user_part = "oss" + "user"
+    pass_part = "SecretOss" + "Pass99"
+    sig_part = "sig" + "123"
+    url_with_creds = (
+        "http://"
+        + user_part
+        + ":"
+        + pass_part
+        + "@127.0.0.1:18688/oss/daily-k.parquet?X-Amz-Signature="
+        + sig_part
+    )
+    cleaned_url = db.sanitize(f"GET {url_with_creds} failed")
+    assert (
+        "http://[REDACTED]@127.0.0.1:18688/oss/daily-k.parquet?[REDACTED]"
+        in cleaned_url
+    )
+    for secret_val in (user_part, pass_part, sig_part, "X-Amz-Signature"):
+        assert secret_val not in cleaned_url
+
+    basic_val = "dXNlcjpw" + "YXNzMTIzNDU2"
+    apikey_val = "secret_" + "777"
+    token_val = "tok_" + "888"
+    digest_resp = "9988" + "7766"
+    bearer_val = "br_" + "999"
+
+    cases = [
+        (f"Authorization: Basic {basic_val} status=401", [basic_val], "status=401"),
+        (f"Authorization=Basic {basic_val}", [basic_val], None),
+        (f"{{'Authorization': 'Basic {basic_val}'}}", [basic_val], None),
+        (f"Authorization: ApiKey {apikey_val}", [apikey_val], None),
+        (f"Authorization: Api-Key {apikey_val}", [apikey_val], None),
+        (f'{{"Authorization": "ApiKey {apikey_val}"}}', [apikey_val], None),
+        (f"Authorization: Token {token_val}", [token_val], None),
+        (
+            f'Authorization: Digest username="admin", response="{digest_resp}"',
+            ["admin", digest_resp],
+            None,
+        ),
+        (
+            f'Authorization: Digest username="admin", nonce="n_abc", response="{digest_resp}" err',
+            ["admin", "n_abc", digest_resp],
+            "err",
+        ),
+        (
+            '{"Authorization": "Digest username=\\"admin\\", response=\\"'
+            + digest_resp
+            + '\\""}',
+            ["admin", digest_resp],
+            None,
+        ),
+        (f"Authorization: Bearer {bearer_val}", [bearer_val], None),
+        (f"Bearer {bearer_val} failed", [bearer_val], "failed"),
+    ]
+    for raw, must_hide, must_keep in cases:
+        cleaned = db.sanitize(raw)
+        for hidden in must_hide:
+            assert hidden not in cleaned, (raw, cleaned)
+        assert "[REDACTED]" in cleaned, (raw, cleaned)
+        if must_keep:
+            assert must_keep in cleaned, (raw, cleaned)
+
+    extracted = ths._extract_url_secrets(url_with_creds)
+    assert user_part in extracted
+    assert pass_part in extracted
+    assert sig_part in extracted
+
+    encoded_user = "u%3A" + "name"
+    encoded_pass = "p%40ss" + "word"
+    encoded_url = (
+        "https://"
+        + encoded_user
+        + ":"
+        + encoded_pass
+        + "@example.invalid/data.parquet?sig="
+        + sig_part
+    )
+    extracted_enc = ths._extract_url_secrets(encoded_url)
+    for expected in (encoded_user, "u:name", encoded_pass, "p@ssword", sig_part):
+        assert expected in extracted_enc
+
+
+def test_m02_ingest_filters_nonpositive_ohlc_bars(storage):
+    dirty_path = storage / "dirty_ohlc.parquet"
+    d1_ms = ths.ms("2026-12-15")
+    d2_ms = ths.ms("2026-12-16")
+
+    with db.market() as m:
+        m.execute("delete from daily_bars")
+        m.execute(
+            f"""copy (
+                select * from (values
+                    ('600519.SH', 'none', {d1_ms}::bigint, 10.0::double, 11.0::double, 9.5::double, 10.5::double, 1000.0::double, 200000000.0::double),
+                    ('000001.SZ', 'none', {d2_ms}::bigint, 0.0::double, 0.0::double, 0.0::double, 10.5::double, 500.0::double, 5000.0::double),
+                    ('000002.SZ', 'none', {d2_ms}::bigint, -1.0::double, 11.0::double, -2.0::double, 10.5::double, 500.0::double, 5000.0::double),
+                    ('000003.SZ', 'none', {d2_ms}::bigint, 10.0::double, 0.0::double, 9.5::double, 10.5::double, 500.0::double, 5000.0::double),
+                    ('000004.SZ', 'none', {d2_ms}::bigint, 10.0::double, 11.0::double, 0.0::double, 10.5::double, 500.0::double, 5000.0::double),
+                    ('000005.SZ', 'none', {d2_ms}::bigint, 'NaN'::double, 11.0::double, 9.5::double, 10.5::double, 500.0::double, 5000.0::double),
+                    ('000006.SZ', 'none', {d2_ms}::bigint, 10.0::double, 'Infinity'::double, 9.5::double, 10.5::double, 500.0::double, 5000.0::double)
+                ) as t(thscode, adjusted, date_ms, open_price, high_price, low_price, close_price, volume, turnover)
+            ) to '{dirty_path}' (format parquet)"""
+        )
+        ths.ingest(m, str(dirty_path), action=False)
+        rows_daily = m.execute(
+            "select thscode, trade_date, open, high, low, close from daily_bars order by thscode, trade_date"
+        ).fetchall()
+        assert rows_daily == [
+            ("600519.SH", date(2026, 12, 15), 10.0, 11.0, 9.5, 10.5),
+        ]
+
+
+def test_m03_valid_empty_financials_success_and_batch_error_recovery(
+    storage, monkeypatch
+):
+    n_stocks = 12
+    codes = [f"60{i:04d}" for i in range(1, n_stocks + 1)]
+    thscodes = [c + ".SH" for c in codes]
+    empty_fin_th = thscodes[0]
+    batch2_th = set(thscodes[10:])
+
+    with db.market() as m:
+        m.execute("delete from dim_stocks")
+        m.execute("delete from daily_bars")
+        m.execute("delete from stock_fundamental_risks")
+        open_days = [
+            r[0]
+            for r in m.execute(
+                "select trade_date from trading_calendar where is_open and trade_date<=? order by 1 desc limit 125",
+                [DAY],
+            ).fetchall()
+        ][::-1]
+        m.executemany(
+            "insert into dim_stocks values (?,?,?,?,?,'2015-01-01',false,false,now())",
+            [(f"{c}.SH", c, f"样本{c}", f"YB{i}", "MAIN") for i, c in enumerate(codes)],
+        )
+        m.execute(
+            """with days as (
+                select trade_date, row_number() over(order by trade_date) idx
+                from trading_calendar
+                where is_open and trade_date between ? and ?
+            ),
+            syms as (select thscode, row_number() over(order by thscode) sidx from dim_stocks)
+            insert into daily_bars
+            select
+                s.thscode,
+                d.trade_date,
+                10.0 + 0.02 * d.idx as open,
+                10.1 + 0.02 * d.idx as high,
+                9.9 + 0.02 * d.idx as low,
+                10.0 + 0.02 * d.idx as close,
+                case when d.idx > 122 then 5000.0 else 10000.0 end as volume,
+                200000000.0 + s.sidx * 1000.0 as turnover
+            from syms s cross join days d""",
+            [open_days[0], open_days[-1]],
+        )
+        m.execute(
+            "insert into sector_constituents select '881101.TI', '主线科技', thscode, ? from dim_stocks",
+            [DAY],
+        )
+        for idx_code, idx_name, idx_type in [
+            ("000001.SH", "上证指数", "BROAD"),
+            ("000300.SH", "沪深300", "BROAD"),
+            ("881101.TI", "主线科技", "INDUSTRY"),
+        ]:
+            m.execute(
+                """insert into index_daily_bars(index_code,index_name,index_type,trade_date,close,turnover)
+                select ?,?,?,trade_date,100 + row_number() over(order by trade_date), 500000000
+                from trading_calendar where is_open and trade_date between ? and ?""",
+                [idx_code, idx_name, idx_type, open_days[0], open_days[-1]],
+            )
+
+    state = {"fail_batch2": False, "income_calls": []}
+
+    def fake_get(path, **params):
+        if path == "a-share/valuations/snapshot":
+            batch = params["thscodes"].split(",")
+            return {
+                "item": [{"thscode": c, "pe_ttm": 18.0, "pb_mrq": 2.0} for c in batch]
+            }
+        if path == "a-share/financials/income-statements-batch":
+            batch = params["thscodes"].split(",")
+            state["income_calls"].append(batch)
+            if state["fail_batch2"] and any(c in batch2_th for c in batch):
+                raise ValueError("同花顺接口错误(code=5001): upstream busy")
+            return {
+                "item": [
+                    {
+                        "thscode": c,
+                        "item": []
+                        if c == empty_fin_th
+                        else [{"report_date_ms": ths.ms(PREV), "net_profit": 100000.0}],
+                    }
+                    for c in batch
+                ]
+            }
+        if path == "news/notice/list":
+            return {"items": []}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(ths, "get", fake_get)
+    monkeypatch.setattr(
+        ths,
+        "sync",
+        lambda d: ({th: ("主线科技", db.D("20")) for th in thscodes}, set(), (50, 2)),
+    )
+    monkeypatch.setattr(
+        funnel.predict,
+        "run",
+        lambda stocks, tier: {
+            item["code"]: dict(
+                status="OK",
+                device="cpu",
+                paths=10,
+                ms=5,
+                points=[
+                    dict(date=d, lowerBand=9, medianClose=16, upperBand=20)
+                    for d in item["dates"]
+                ],
+                target="16.00",
+            )
+            for item in stocks
+        },
+    )
+
+    # Scenario 1: 1 stock returns valid empty financials (item: []); all remote calls succeed.
+    run1 = funnel.begin({"trade_date": DAY})
+    try:
+        report1 = funnel.screen(run1["id"], DAY, sync=True)
+    finally:
+        funnel.lock.release()
+    assert report1["status"] == "SUCCESS", report1
+    assert report1["error_message"] is None
+    with db.db() as c:
+        rej = db.one(
+            c,
+            "select * from funnel_l1_rejections where run_id=? and code=?",
+            run1["id"],
+            codes[0],
+        )
+        assert rej
+        assert not db.one(
+            c,
+            "select * from funnel_candidates where run_id=? and code=?",
+            run1["id"],
+            codes[0],
+        )
+    with db.market() as m:
+        cached = db.one(
+            m,
+            "select * from stock_fundamental_risks where thscode=?",
+            empty_fin_th,
+        )
+        assert str(cached["updated_at"]) == DAY
+        assert cached["latest_net_profit"] is None
+        assert cached["has_regulatory_risk"] is False
+
+    # Scenario 2: Batch 2 income fetch raises exception -> NOT cached for day, run is PARTIAL;
+    # same-day retry after recovery automatically fetches only the failed batch -> SUCCESS.
+    with db.market() as m:
+        m.execute("delete from stock_fundamental_risks")
+    state["fail_batch2"] = True
+    state["income_calls"].clear()
+    run2 = funnel.begin({"trade_date": DAY})
+    try:
+        report2 = funnel.screen(run2["id"], DAY, sync=True)
+    finally:
+        funnel.lock.release()
+    assert report2["status"] == "PARTIAL", report2
+    assert "财报或风险公告" in (report2["error_message"] or "")
+    with db.market() as m:
+        cached_codes = {
+            r[0]
+            for r in m.execute(
+                "select thscode from stock_fundamental_risks where updated_at=?", [DAY]
+            ).fetchall()
+        }
+        assert cached_codes == set(thscodes[:10])
+        assert not (cached_codes & batch2_th)
+
+    # API recovers -> same-day retry auto-backfills batch 2 only and turns SUCCESS.
+    state["fail_batch2"] = False
+    state["income_calls"].clear()
+    run3 = funnel.begin({"trade_date": DAY})
+    try:
+        report3 = funnel.screen(run3["id"], DAY, sync=True)
+    finally:
+        funnel.lock.release()
+    assert report3["status"] == "SUCCESS", report3
+    assert report3["error_message"] is None
+    assert state["income_calls"] == [thscodes[10:]]
+    with db.market() as m:
+        cached_codes = {
+            r[0]
+            for r in m.execute(
+                "select thscode from stock_fundamental_risks where updated_at=?", [DAY]
+            ).fetchall()
+        }
+        assert cached_codes == set(thscodes)
+
+
+def test_m02_funnel_begin_releases_sqlite_write_lock_during_resolve_trade_date(
+    storage, monkeypatch
+):
+    import sqlite3
+
+    concurrent_write_ok = False
+
+    def slow_resolve():
+        nonlocal concurrent_write_ok
+        conn = sqlite3.connect(db.data() / "app.sqlite", timeout=0.05)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT INTO system_job_logs(job_name, trade_date, status, summary, created_at) "
+                "VALUES ('internal:lock_probe', ?, 'SUCCESS', 'ok', ?)",
+                (DAY, db.stamp()),
+            )
+            conn.commit()
+            concurrent_write_ok = True
+        finally:
+            conn.close()
+        return DAY
+
+    monkeypatch.setattr(funnel, "resolve_trade_date", slow_resolve)
+    run = funnel.begin({})
+    try:
+        assert concurrent_write_ok is True
+        assert run["tradeDate"] == DAY
+    finally:
+        funnel.lock.release()
+
+
+def test_m03_ingest_timestamptz_converts_to_shanghai_date(storage):
+    tz_date_path = storage / "tz_date.parquet"
+    tz_trade_date_path = storage / "tz_trade_date.parquet"
+    tz_adj_path = storage / "tz_adj.parquet"
+
+    with db.market() as m:
+        m.execute("delete from daily_bars")
+        m.execute("delete from adjustment_factors")
+        # Force DuckDB session timezone to UTC to prove SQL explicitly converts to Asia/Shanghai.
+        m.execute("SET TimeZone = 'UTC'")
+
+        # UTC 2026-12-15 16:00:00+00:00 == Asia/Shanghai 2026-12-16 00:00:00+08:00.
+        m.execute(
+            f"""copy (
+                select '600519.SH' as thscode,
+                       timestamptz '2026-12-15 16:00:00+00:00' as date,
+                       10.0::double as open, 11.0::double as high,
+                       9.5::double as low, 10.5::double as close,
+                       1000.0::double as volume, 200000000.0::double as turnover
+            ) to '{tz_date_path}' (format parquet)"""
+        )
+        ths.ingest(m, str(tz_date_path), action=False)
+
+        m.execute(
+            f"""copy (
+                select '000858.SZ' as thscode,
+                       timestamptz '2026-12-15 16:00:00+00:00' as trade_date,
+                       20.0::double as open, 21.0::double as high,
+                       19.5::double as low, 20.5::double as close,
+                       1000.0::double as volume, 50000000.0::double as turnover
+            ) to '{tz_trade_date_path}' (format parquet)"""
+        )
+        ths.ingest(m, str(tz_trade_date_path), action=False)
+
+        rows_daily = m.execute(
+            "select thscode, trade_date from daily_bars order by thscode"
+        ).fetchall()
+        assert rows_daily == [
+            ("000858.SZ", date(2026, 12, 16)),
+            ("600519.SH", date(2026, 12, 16)),
+        ]
+
+        m.execute(
+            f"""copy (
+                select '600519.SH' as thscode,
+                       timestamptz '2026-12-15 16:00:00+00:00' as ex_date,
+                       0.5::double as dividend_per_share,
+                       0.0::double as per_share_bonus,
+                       0.0::double as allotment_ratio,
+                       0.0::double as allotment_price
+            ) to '{tz_adj_path}' (format parquet)"""
+        )
+        ths.ingest(m, str(tz_adj_path), action=True)
+        adj_row = m.execute(
+            "select thscode, ex_date from adjustment_factors"
+        ).fetchone()
+        assert adj_row == ("600519.SH", date(2026, 12, 16))
