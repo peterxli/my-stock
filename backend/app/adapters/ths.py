@@ -33,7 +33,9 @@ THS_MIN_INTERVAL_MAX_SEC = 5.0
 INDEX_RETRY_COOLDOWNS = (1.5, 3.0)
 INDEX_MAX_WORKERS = 2
 INDEX_BISECT_MAX_REQUESTS = 24
-INDEX_RETRY_BUDGET_SEC = 240.0
+INDEX_RETRY_BUDGET_SEC = 220.0
+CONSTITUENTS_SYNC_BUDGET_SEC = 45.0
+_DEADLINE_MIN_REMAINING_SEC = 0.05
 LEADER_COLLAPSE_THRESHOLD = 20
 LEADER_FALLBACK_MIN_SECTORS = 50
 LEADER_FALLBACK_LOOKBACK_DAYS = 15
@@ -63,11 +65,13 @@ class ThsApiError(ValueError):
         ths_code: int | None = None,
         http_status: int | None = None,
         is_network: bool = False,
+        is_budget_exceeded: bool = False,
     ) -> None:
         super().__init__(message)
         self.ths_code = ths_code
         self.http_status = http_status
         self.is_network = is_network
+        self.is_budget_exceeded = is_budget_exceeded
 
 
 @contextmanager
@@ -78,6 +82,37 @@ def _single_attempt_request():
         yield
     finally:
         _SINGLE_ATTEMPT_TLS.enabled = prev
+
+
+def _current_deadline() -> float | None:
+    return getattr(_SINGLE_ATTEMPT_TLS, "deadline_monotonic", None)
+
+
+def _deadline_remaining(deadline: float | None = None) -> float | None:
+    effective = _current_deadline() if deadline is None else deadline
+    if effective is None:
+        return None
+    return effective - time.monotonic()
+
+
+def _budget_error(message: str = "同花顺请求达到时间预算上限") -> ThsApiError:
+    return ThsApiError(message, is_network=True, is_budget_exceeded=True)
+
+
+@contextmanager
+def _request_deadline(deadline_monotonic: float | None):
+    prev = getattr(_SINGLE_ATTEMPT_TLS, "deadline_monotonic", None)
+    if deadline_monotonic is None:
+        effective = prev
+    elif prev is None:
+        effective = float(deadline_monotonic)
+    else:
+        effective = min(prev, float(deadline_monotonic))
+    _SINGLE_ATTEMPT_TLS.deadline_monotonic = effective
+    try:
+        yield effective
+    finally:
+        _SINGLE_ATTEMPT_TLS.deadline_monotonic = prev
 
 
 def _ths_extra_secrets(explicit_key: str | None = None) -> list[str]:
@@ -120,16 +155,35 @@ def _min_interval_sec() -> float:
 
 def _throttle_wait() -> None:
     global _LAST_REQUEST_AT
+    deadline = _current_deadline()
     interval = _min_interval_sec()
     if interval <= 0:
+        if (
+            deadline is not None
+            and (deadline - time.monotonic()) <= _DEADLINE_MIN_REMAINING_SEC
+        ):
+            raise _budget_error()
         return
     with _THROTTLE_LOCK:
         now = time.monotonic()
+        if deadline is not None:
+            remaining = deadline - now
+            if remaining <= _DEADLINE_MIN_REMAINING_SEC:
+                raise _budget_error()
         target = max(now, _LAST_REQUEST_AT + interval)
+        wait = target - now
+        if deadline is not None:
+            remaining = deadline - now
+            if wait >= remaining or (remaining - wait) <= _DEADLINE_MIN_REMAINING_SEC:
+                raise _budget_error()
         _LAST_REQUEST_AT = target
-    wait = target - now
     if wait > 0:
         time.sleep(wait)
+        if (
+            deadline is not None
+            and (deadline - time.monotonic()) <= _DEADLINE_MIN_REMAINING_SEC
+        ):
+            raise _budget_error()
 
 
 def _parse_retry_after(resp) -> float | None:
@@ -230,30 +284,52 @@ def get(path, **params):
         raise ValueError("同花顺未配置")
     is_snapshot = path.endswith("prices/snapshot")
     single_attempt = is_snapshot or bool(getattr(_SINGLE_ATTEMPT_TLS, "enabled", False))
+    deadline = _current_deadline()
     delays = (0,) if single_attempt else RETRY_DELAYS
     timeout = 4 if is_snapshot else 15
     last_reason = "同花顺数据暂不可用"
     last_ths_code: int | None = None
     last_http_status: int | None = None
     last_is_network = False
+    has_last_err = False
     next_delay: float | None = None
     for attempt, delay in enumerate(delays):
         sleep_sec = delay if next_delay is None else next_delay
         next_delay = None
         if sleep_sec > 0:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if (
+                    remaining <= 0
+                    or sleep_sec >= remaining
+                    or (remaining - sleep_sec) <= _DEADLINE_MIN_REMAINING_SEC
+                ):
+                    if has_last_err:
+                        break
+                    raise _budget_error()
             time.sleep(sleep_sec)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= _DEADLINE_MIN_REMAINING_SEC:
+                if has_last_err:
+                    break
+                raise _budget_error()
+            effective_timeout: int | float = min(float(timeout), remaining)
+        else:
+            effective_timeout = timeout
         try:
             resp = httpx.get(
                 "https://fuyao.aicubes.cn/api/" + path,
                 params=params,
                 headers={"X-api-key": key},
-                timeout=timeout,
+                timeout=effective_timeout,
             )
             if resp.status_code in (429, 502, 503, 504):
                 last_reason = f"同花顺接口限流或异常(HTTP {resp.status_code})"
                 last_http_status = resp.status_code
                 last_ths_code = None
                 last_is_network = False
+                has_last_err = True
                 if attempt < len(delays) - 1:
                     if resp.status_code == 429 and not single_attempt:
                         retry_after = _parse_retry_after(resp)
@@ -268,6 +344,7 @@ def get(path, **params):
             last_http_status = None
             last_ths_code = None
             last_is_network = True
+            has_last_err = True
             if attempt < len(delays) - 1:
                 continue
             break
@@ -300,6 +377,7 @@ def get(path, **params):
             last_ths_code = None
         last_http_status = None
         last_is_network = False
+        has_last_err = True
         if last_ths_code not in (4001, 5001, 5002, 5003):
             break
     raise ThsApiError(
@@ -974,17 +1052,19 @@ def fundamentals(m, codes, day):
 
 def indexes(m, day):
     started_at = time.monotonic()
+    deadline = started_at + float(INDEX_RETRY_BUDGET_SEC)
     catalog = BROAD.copy()
     for tag, kind in [("industry", "INDUSTRY"), ("cn_concept", "CONCEPT")]:
         try:
-            _throttle_wait()
-            catalog.update(
-                {
-                    i["thscode"]: (i["name"], kind)
-                    for i in items(INDEX + "catalog/ths-index-list", tag=tag)
-                    if i.get("thscode") and i.get("name")
-                }
-            )
+            with _request_deadline(deadline):
+                _throttle_wait()
+                catalog.update(
+                    {
+                        i["thscode"]: (i["name"], kind)
+                        for i in items(INDEX + "catalog/ths-index-list", tag=tag)
+                        if i.get("thscode") and i.get("name")
+                    }
+                )
         except Exception as exc:
             _LOG.warning(
                 "[eod_sync:indexes] 拉取板块目录降级 tag=%s err=%s",
@@ -1058,7 +1138,7 @@ def indexes(m, day):
     bisect_budget_warned = False
 
     def _budget_exceeded() -> bool:
-        return (time.monotonic() - started_at) >= float(INDEX_RETRY_BUDGET_SEC)
+        return (deadline - time.monotonic()) <= _DEADLINE_MIN_REMAINING_SEC
 
     def _consume_bisect_budget() -> bool:
         nonlocal bisect_used, bisect_budget_warned
@@ -1068,8 +1148,11 @@ def indexes(m, day):
                 bisect_budget_warned = True
                 if should_warn:
                     _LOG.warning(
-                        "[eod_sync:indexes] 板块指数二分拆批请求预算已耗尽，停止继续拆批 budget=%d",
-                        INDEX_BISECT_MAX_REQUESTS,
+                        "[eod_sync:indexes] %s",
+                        sanitize(
+                            f"板块指数二分拆批请求预算已耗尽，停止继续拆批 budget={INDEX_BISECT_MAX_REQUESTS}",
+                            extra_secrets=_ths_extra_secrets(),
+                        ),
                     )
                 return False
             bisect_used += 1
@@ -1079,7 +1162,7 @@ def indexes(m, day):
         if _budget_exceeded() or not _consume_bisect_budget():
             return [], list(group)
         try:
-            with _single_attempt_request():
+            with _request_deadline(deadline), _single_attempt_request():
                 return fetch_group_raw(group), []
         except Exception as exc:
             if len(group) <= 1:
@@ -1104,33 +1187,63 @@ def indexes(m, day):
         right_recs, right_failed = _fetch_with_bisect(group[mid:])
         return left_recs + right_recs, left_failed + right_failed
 
-    all_records = fetch_group_raw(broad_codes)
+    with _request_deadline(deadline):
+        all_records = fetch_group_raw(broad_codes)
     groups = [tuple(g) for g in batched(other_codes, 10)]
     ok_batches = 0
     failed_batches = 0
     retried_batches = 0
+    round1_budget_skipped = 0
     failed_codes: list[str] = []
     pending_groups: list[tuple[tuple[str, ...], Exception]] = []
 
     if groups:
+        round1_warn_lock = threading.Lock()
+        round1_budget_warned = False
 
         def _fetch_round1(group):
+            nonlocal round1_budget_warned
+            if _budget_exceeded():
+                with round1_warn_lock:
+                    should_warn = not round1_budget_warned
+                    round1_budget_warned = True
+                if should_warn:
+                    _LOG.warning(
+                        "[eod_sync:indexes] %s",
+                        sanitize(
+                            f"板块指数首轮拉取达到时间预算上限，跳过剩余排队批次 budget={float(INDEX_RETRY_BUDGET_SEC):g}s",
+                            extra_secrets=_ths_extra_secrets(),
+                        ),
+                    )
+                return (
+                    False,
+                    group,
+                    [],
+                    _budget_error("板块指数首轮拉取达到时间预算上限"),
+                    True,
+                )
             try:
-                return True, group, fetch_group_raw(group), None
+                with _request_deadline(deadline):
+                    return True, group, fetch_group_raw(group), None, False
             except Exception as exc:
-                return False, group, [], exc
+                return False, group, [], exc, False
 
         with ThreadPoolExecutor(max_workers=INDEX_MAX_WORKERS) as pool:
-            for ok, group, batch_records, exc in pool.map(_fetch_round1, groups):
+            for ok, group, batch_records, exc, skipped in pool.map(
+                _fetch_round1, groups
+            ):
                 if ok:
                     all_records.extend(batch_records)
                     ok_batches += 1
                 else:
-                    _LOG.warning(
-                        "[eod_sync:indexes] 板块指数首轮批量拉取失败，加入补拉队列 size=%d err=%s",
-                        len(group),
-                        _sanitize_exc(exc),
-                    )
+                    if skipped:
+                        round1_budget_skipped += 1
+                    else:
+                        _LOG.warning(
+                            "[eod_sync:indexes] 板块指数首轮批量拉取失败，加入补拉队列 size=%d err=%s",
+                            len(group),
+                            _sanitize_exc(exc),
+                        )
                     pending_groups.append((group, exc))
 
     cooldowns = tuple(INDEX_RETRY_COOLDOWNS)
@@ -1139,11 +1252,24 @@ def indexes(m, day):
             break
         if _budget_exceeded():
             _LOG.warning(
-                "[eod_sync:indexes] 板块指数补拉达到时间预算上限，停止后续重试 remaining=%d",
-                len(pending_groups),
+                "[eod_sync:indexes] %s",
+                sanitize(
+                    f"板块指数补拉达到时间预算上限，停止后续重试 remaining={len(pending_groups)} skipped_round1={round1_budget_skipped} budget={float(INDEX_RETRY_BUDGET_SEC):g}s",
+                    extra_secrets=_ths_extra_secrets(),
+                ),
             )
             break
         if cooldown > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= cooldown + _DEADLINE_MIN_REMAINING_SEC:
+                _LOG.warning(
+                    "[eod_sync:indexes] %s",
+                    sanitize(
+                        f"板块指数补拉剩余预算不足冷却等待，停止后续重试 remaining={len(pending_groups)} skipped_round1={round1_budget_skipped} budget={float(INDEX_RETRY_BUDGET_SEC):g}s",
+                        extra_secrets=_ths_extra_secrets(),
+                    ),
+                )
+                break
             time.sleep(cooldown)
         is_last_round = round_idx == len(cooldowns) - 1
         next_pending: list[tuple[tuple[str, ...], Exception]] = []
@@ -1171,7 +1297,7 @@ def indexes(m, day):
                     failed_codes.extend(group)
                 continue
             try:
-                with _single_attempt_request():
+                with _request_deadline(deadline), _single_attempt_request():
                     batch_records = fetch_group_raw(group)
                 all_records.extend(batch_records)
                 ok_batches += 1
@@ -1281,6 +1407,13 @@ def leaders(m, day, hot, refresh=False):
     ranks = sorted(ranks, key=lambda row: (-row["score"], row["index_code"]))[:20]
 
     if refresh and ranks:
+        constituents_deadline = time.monotonic() + float(CONSTITUENTS_SYNC_BUDGET_SEC)
+        constituents_budget_hit = False
+
+        def _constituents_budget_exceeded() -> bool:
+            return (
+                constituents_deadline - time.monotonic()
+            ) <= _DEADLINE_MIN_REMAINING_SEC
 
         def _sync_constituent(code, name):
             _throttle_wait()
@@ -1297,22 +1430,75 @@ def leaders(m, day, hot, refresh=False):
                 )
 
         failed_sectors: list[tuple[str, str, Exception]] = []
-        for sector in ranks:
+        for idx, sector in enumerate(ranks):
             code, name = sector["index_code"], sector["index_name"]
+            if _constituents_budget_exceeded():
+                constituents_budget_hit = True
+                budget_exc = _budget_error("板块成分股同步达到时间预算上限")
+                skipped_count = len(ranks) - idx
+                for rem_sector in ranks[idx:]:
+                    failed_sectors.append(
+                        (rem_sector["index_code"], rem_sector["index_name"], budget_exc)
+                    )
+                _LOG.warning(
+                    "[eod_sync:indexes] %s",
+                    sanitize(
+                        f"板块成分股首轮同步达到时间预算上限，跳过剩余板块并回退本地缓存 day={day} skipped={skipped_count} budget={float(CONSTITUENTS_SYNC_BUDGET_SEC):g}s",
+                        extra_secrets=_ths_extra_secrets(),
+                    ),
+                )
+                break
             try:
-                _sync_constituent(code, name)
+                with _request_deadline(constituents_deadline):
+                    _sync_constituent(code, name)
             except Exception as exc:
                 failed_sectors.append((code, name, exc))
 
         for cooldown in tuple(INDEX_RETRY_COOLDOWNS):
             if not failed_sectors:
                 break
+            if _constituents_budget_exceeded():
+                constituents_budget_hit = True
+                _LOG.warning(
+                    "[eod_sync:indexes] %s",
+                    sanitize(
+                        f"板块成分股补拉达到时间预算上限，停止后续重试并回退本地缓存 day={day} remaining={len(failed_sectors)} budget={float(CONSTITUENTS_SYNC_BUDGET_SEC):g}s",
+                        extra_secrets=_ths_extra_secrets(),
+                    ),
+                )
+                break
             if cooldown > 0:
+                remaining = constituents_deadline - time.monotonic()
+                if remaining <= cooldown + _DEADLINE_MIN_REMAINING_SEC:
+                    constituents_budget_hit = True
+                    _LOG.warning(
+                        "[eod_sync:indexes] %s",
+                        sanitize(
+                            f"板块成分股补拉剩余预算不足冷却等待，停止后续重试并回退本地缓存 day={day} remaining={len(failed_sectors)} budget={float(CONSTITUENTS_SYNC_BUDGET_SEC):g}s",
+                            extra_secrets=_ths_extra_secrets(),
+                        ),
+                    )
+                    break
                 time.sleep(cooldown)
             still_failed: list[tuple[str, str, Exception]] = []
-            for code, name, _prev_exc in failed_sectors:
+            for retry_idx, (code, name, _prev_exc) in enumerate(failed_sectors):
+                if _constituents_budget_exceeded():
+                    constituents_budget_hit = True
+                    still_failed.extend(failed_sectors[retry_idx:])
+                    _LOG.warning(
+                        "[eod_sync:indexes] %s",
+                        sanitize(
+                            f"板块成分股补拉达到时间预算上限，中止本轮剩余重试 day={day} remaining={len(failed_sectors) - retry_idx} budget={float(CONSTITUENTS_SYNC_BUDGET_SEC):g}s",
+                            extra_secrets=_ths_extra_secrets(),
+                        ),
+                    )
+                    break
                 try:
-                    _sync_constituent(code, name)
+                    with (
+                        _request_deadline(constituents_deadline),
+                        _single_attempt_request(),
+                    ):
+                        _sync_constituent(code, name)
                 except Exception as exc:
                     still_failed.append((code, name, exc))
             failed_sectors = still_failed
@@ -1325,10 +1511,11 @@ def leaders(m, day, hot, refresh=False):
                     _sanitize_exc(exc),
                 )
             _LOG.warning(
-                "[eod_sync:indexes] 板块成分股补拉存在降级 day=%s total=%d failed_count=%d",
-                day,
-                len(ranks),
-                len(failed_sectors),
+                "[eod_sync:indexes] %s",
+                sanitize(
+                    f"板块成分股补拉存在降级 day={day} total={len(ranks)} failed_count={len(failed_sectors)} budget_hit={constituents_budget_hit}",
+                    extra_secrets=_ths_extra_secrets(),
+                ),
             )
 
     weighted = []

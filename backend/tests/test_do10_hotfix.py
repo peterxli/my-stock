@@ -1,5 +1,6 @@
 import logging
 import math
+import threading
 from datetime import date, datetime, timedelta, timezone
 from email.utils import format_datetime
 
@@ -1260,3 +1261,400 @@ def test_do10_leaders_long_holiday_15d_fallback(caplog):
             and "fallback_count=55" in r.message
             for r in caplog.records
         )
+
+
+class _VirtualClock:
+    """Thread-safe virtual monotonic clock + sleep for zero-wait SLO stress tests."""
+
+    def __init__(self, concurrency: int = 2, start_wall: float = 1000.0):
+        self._lock = threading.Lock()
+        self.start_wall = start_wall
+        self.wall_sec = start_wall
+        self.cum_sleep = 0.0
+        self.sleep_events: list[float] = []
+        self.concurrency = max(1, concurrency)
+
+    def _divisor(self) -> int:
+        if threading.current_thread() is not threading.main_thread():
+            return self.concurrency
+        return 1
+
+    def monotonic(self) -> float:
+        with self._lock:
+            return self.wall_sec
+
+    def sleep(self, sec: float) -> None:
+        if sec <= 0:
+            return
+        with self._lock:
+            self.cum_sleep += sec
+            self.sleep_events.append(sec)
+            self.wall_sec += sec / self._divisor()
+
+    def add_latency(self, sec: float) -> None:
+        if sec <= 0:
+            return
+        with self._lock:
+            self.wall_sec += sec / self._divisor()
+
+    @property
+    def elapsed_wall(self) -> float:
+        with self._lock:
+            return self.wall_sec - self.start_wall
+
+
+def test_do10_def02_r2_deadline_context_throttle_and_timeout_clamping(monkeypatch):
+    assert ths.INDEX_RETRY_BUDGET_SEC == 220.0
+    assert ths.CONSTITUENTS_SYNC_BUDGET_SEC == 45.0
+    assert ths._current_deadline() is None
+    assert ths._is_bad_code_error(ths._budget_error()) is False
+
+    # Nested _request_deadline picks min(prev, inner) and restores cleanly on exit
+    with ths._request_deadline(1200.0) as outer:
+        assert outer == 1200.0
+        assert ths._current_deadline() == 1200.0
+        with ths._request_deadline(1250.0) as looser:
+            assert looser == 1200.0
+            assert ths._current_deadline() == 1200.0
+        assert ths._current_deadline() == 1200.0
+        with ths._request_deadline(1100.0) as tighter:
+            assert tighter == 1100.0
+            assert ths._current_deadline() == 1100.0
+        assert ths._current_deadline() == 1200.0
+    assert ths._current_deadline() is None
+
+    # _throttle_wait() must not reserve slot or sleep when budget is exhausted or wait >= remaining
+    monkeypatch.setenv("MY_STOCK_THS_MIN_INTERVAL_SEC", "0.5")
+    monkeypatch.setattr(ths, "_LAST_REQUEST_AT", 1000.0)
+    now_box = [1000.0]
+    sleeps: list[float] = []
+    monkeypatch.setattr(ths.time, "monotonic", lambda: now_box[0])
+    monkeypatch.setattr(ths.time, "sleep", lambda s: sleeps.append(s))
+
+    # Remaining 0.4s < wait 0.5s -> fail fast without advancing _LAST_REQUEST_AT or sleeping
+    with ths._request_deadline(1000.4):
+        with pytest.raises(ths.ThsApiError) as exc_info:
+            ths._throttle_wait()
+    assert exc_info.value.is_network is True
+    assert exc_info.value.is_budget_exceeded is True
+    assert ths._LAST_REQUEST_AT == 1000.0
+    assert sleeps == []
+
+    # get() clamps timeout to remaining when deadline is active, and keeps exact timeout when None
+    monkeypatch.setattr(ths, "secret", lambda k: "fake_key_deadline")
+    seen_timeouts: list[int | float] = []
+
+    def fake_get_ok(url, params=None, headers=None, timeout=None):
+        seen_timeouts.append(timeout)
+        req = httpx.Request("GET", url)
+        return httpx.Response(200, json={"code": 0, "data": {"ok": 1}}, request=req)
+
+    monkeypatch.setattr(ths.httpx, "get", fake_get_ok)
+    assert ths.get("a-share-index/test") == {"ok": 1}
+    with ths._request_deadline(1003.25):
+        assert ths.get("a-share-index/test") == {"ok": 1}
+    assert seen_timeouts == [15, pytest.approx(3.25)]
+
+
+def test_do10_def02_r2_indexes_710_all_429_ra10_enforces_deadline(monkeypatch, caplog):
+    raw_secret = "THS_DEADLINE_SECRET_429_XYZ"
+    monkeypatch.setenv("MY_STOCK_THS_MIN_INTERVAL_SEC", "0.16")
+    monkeypatch.setattr(ths, "_LAST_REQUEST_AT", 0.0)
+    monkeypatch.setattr(ths, "INDEX_RETRY_COOLDOWNS", (1.5, 3.0))
+    monkeypatch.setattr(ths, "RETRY_DELAYS", (0, 0.5, 1.5, 3.0))
+    monkeypatch.setattr(ths, "secret", lambda k: raw_secret)
+
+    clock = _VirtualClock(concurrency=ths.INDEX_MAX_WORKERS)
+    monkeypatch.setattr(ths.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(ths.time, "sleep", clock.sleep)
+
+    sectors_710 = [
+        {"thscode": f"88{i:04d}.TI", "name": f"限流全量{i}"} for i in range(710)
+    ]
+    batch_calls: list[tuple[str, ...]] = []
+    calls_after_budget = 0
+    call_lock = threading.Lock()
+
+    def fake_httpx_429(url, params=None, headers=None, timeout=None):
+        nonlocal calls_after_budget
+        req = httpx.Request("GET", url)
+        if url.endswith("catalog/ths-index-list"):
+            data = sectors_710 if (params or {}).get("tag") == "industry" else []
+            return httpx.Response(
+                200, json={"code": 0, "data": {"item": data}}, request=req
+            )
+        if url.endswith("prices/historical-batch"):
+            codes = tuple((params or {}).get("thscodes", "").split(","))
+            if "000001.SH" in codes:
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "item": [
+                                {"thscode": c, "item": [_make_bar(DAY)]} for c in codes
+                            ]
+                        },
+                    },
+                    request=req,
+                )
+            with call_lock:
+                batch_calls.append(codes)
+                if clock.elapsed_wall >= ths.INDEX_RETRY_BUDGET_SEC:
+                    calls_after_budget += 1
+            return httpx.Response(429, headers={"Retry-After": "10"}, request=req)
+        raise AssertionError(url)
+
+    monkeypatch.setattr(ths.httpx, "get", fake_httpx_429)
+    with db.market() as m:
+        m.execute("delete from index_daily_bars")
+        with caplog.at_level(logging.WARNING, logger="my_stock"):
+            ths.indexes(m, DAY)
+
+    assert clock.elapsed_wall <= ths.INDEX_RETRY_BUDGET_SEC + 15.0
+    assert clock.elapsed_wall < 300.0
+    assert len(batch_calls) < 200
+    assert calls_after_budget == 0
+    assert all(len(c) == 10 for c in batch_calls)
+    joined_logs = "\n".join(r.getMessage() for r in caplog.records)
+    assert raw_secret not in joined_logs
+
+
+@pytest.mark.parametrize("timeout_mode", ["respect_timeout", "fixed_15s"])
+def test_do10_def02_r2_indexes_710_all_read_timeout_enforces_deadline(
+    monkeypatch, timeout_mode
+):
+    monkeypatch.setenv("MY_STOCK_THS_MIN_INTERVAL_SEC", "0.16")
+    monkeypatch.setattr(ths, "_LAST_REQUEST_AT", 0.0)
+    monkeypatch.setattr(ths, "INDEX_RETRY_COOLDOWNS", (1.5, 3.0))
+    monkeypatch.setattr(ths, "RETRY_DELAYS", (0, 0.5, 1.5, 3.0))
+    monkeypatch.setattr(ths, "secret", lambda k: "fake_key_timeout")
+
+    clock = _VirtualClock(concurrency=ths.INDEX_MAX_WORKERS)
+    monkeypatch.setattr(ths.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(ths.time, "sleep", clock.sleep)
+
+    sectors_710 = [
+        {"thscode": f"88{i:04d}.TI", "name": f"超时全量{i}"} for i in range(710)
+    ]
+    batch_calls: list[tuple[str, ...]] = []
+    seen_timeouts: list[float] = []
+    call_lock = threading.Lock()
+
+    def fake_httpx_timeout(url, params=None, headers=None, timeout=None):
+        req = httpx.Request("GET", url)
+        if url.endswith("catalog/ths-index-list"):
+            data = sectors_710 if (params or {}).get("tag") == "industry" else []
+            return httpx.Response(
+                200, json={"code": 0, "data": {"item": data}}, request=req
+            )
+        if url.endswith("prices/historical-batch"):
+            codes = tuple((params or {}).get("thscodes", "").split(","))
+            if "000001.SH" in codes:
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "item": [
+                                {"thscode": c, "item": [_make_bar(DAY)]} for c in codes
+                            ]
+                        },
+                    },
+                    request=req,
+                )
+            with call_lock:
+                batch_calls.append(codes)
+                seen_timeouts.append(float(timeout))
+            if timeout_mode == "respect_timeout":
+                clock.add_latency(float(timeout))
+            else:
+                clock.add_latency(15.0)
+            raise httpx.ReadTimeout("read timed out")
+        raise AssertionError(url)
+
+    monkeypatch.setattr(ths.httpx, "get", fake_httpx_timeout)
+    with db.market() as m:
+        m.execute("delete from index_daily_bars")
+        ths.indexes(m, DAY)
+
+    assert clock.elapsed_wall <= ths.INDEX_RETRY_BUDGET_SEC + 15.0
+    assert clock.elapsed_wall < 300.0
+    assert len(batch_calls) < 100
+    assert all(len(c) == 10 for c in batch_calls)
+    assert all(0.0 < t <= 15.0 for t in seen_timeouts)
+    if timeout_mode == "respect_timeout":
+        assert clock.elapsed_wall <= ths.INDEX_RETRY_BUDGET_SEC + 0.5
+
+
+@pytest.mark.parametrize("failure_mode", ["http_429_ra10", "read_timeout_15s"])
+def test_do10_def02_r2_leaders_top20_constituents_budget_and_cache_fallback(
+    monkeypatch, caplog, failure_mode
+):
+    raw_secret = "THS_LEADER_BUDGET_SECRET_999"
+    monkeypatch.setenv("MY_STOCK_THS_MIN_INTERVAL_SEC", "0.16")
+    monkeypatch.setattr(ths, "_LAST_REQUEST_AT", 0.0)
+    monkeypatch.setattr(ths, "INDEX_RETRY_COOLDOWNS", (1.5, 3.0))
+    monkeypatch.setattr(ths, "RETRY_DELAYS", (0, 0.5, 1.5, 3.0))
+    monkeypatch.setattr(ths, "secret", lambda k: raw_secret)
+
+    clock = _VirtualClock(concurrency=1)
+    monkeypatch.setattr(ths.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(ths.time, "sleep", clock.sleep)
+
+    const_calls: list[str] = []
+
+    def fake_httpx_const(url, params=None, headers=None, timeout=None):
+        req = httpx.Request("GET", url)
+        assert url.endswith("constituents/ths-stock-list")
+        const_calls.append((params or {}).get("thscode", ""))
+        if failure_mode == "http_429_ra10":
+            return httpx.Response(429, headers={"Retry-After": "10"}, request=req)
+        clock.add_latency(15.0)
+        raise httpx.ReadTimeout("constituent read timed out")
+
+    monkeypatch.setattr(ths.httpx, "get", fake_httpx_const)
+
+    with db.market() as m:
+        m.execute("delete from index_daily_bars")
+        m.execute("delete from sector_constituents")
+        open_25 = _seed_trading_days(m, DAY, 25)
+        for idx in range(25):
+            code = f"887{idx:03d}.TI"
+            name = f"成分股预算板块{idx}"
+            for d_i, d_str in enumerate(open_25):
+                close = 1000.0 + d_i * (1.0 + idx * 0.25)
+                m.execute(
+                    "insert or replace into index_daily_bars values (?,?,?,?,?,?,?,?,?,?)",
+                    [
+                        code,
+                        name,
+                        "INDUSTRY",
+                        d_str,
+                        close,
+                        close,
+                        close,
+                        close,
+                        1e5,
+                        1e8,
+                    ],
+                )
+            m.execute(
+                "insert or replace into sector_constituents values (?,?,?,?)",
+                [code, name, f"60{idx:04d}.SH", PREV],
+            )
+
+        with caplog.at_level(logging.WARNING, logger="my_stock"):
+            result = ths.leaders(m, DAY, {"600024.SH"}, refresh=True)
+
+    assert clock.elapsed_wall <= ths.CONSTITUENTS_SYNC_BUDGET_SEC + 15.0
+    if failure_mode == "http_429_ra10":
+        assert clock.elapsed_wall <= ths.CONSTITUENTS_SYNC_BUDGET_SEC + 0.5
+    assert len(const_calls) < 80
+    # Cached constituents remain intact and usable after budget cutoff
+    assert "600024.SH" in result
+    assert result["600024.SH"][0] == "成分股预算板块24"
+    joined_logs = "\n".join(r.getMessage() for r in caplog.records)
+    assert "budget_hit=True" in joined_logs
+    assert raw_secret not in joined_logs
+
+
+@pytest.mark.parametrize("failure_mode", ["http_429_ra10", "read_timeout_15s"])
+def test_do10_def02_r2_combined_indexes_and_leaders_strictly_under_300s_slo(
+    monkeypatch, failure_mode
+):
+    monkeypatch.setenv("MY_STOCK_THS_MIN_INTERVAL_SEC", "0.16")
+    monkeypatch.setattr(ths, "_LAST_REQUEST_AT", 0.0)
+    monkeypatch.setattr(ths, "INDEX_RETRY_COOLDOWNS", (1.5, 3.0))
+    monkeypatch.setattr(ths, "RETRY_DELAYS", (0, 0.5, 1.5, 3.0))
+    monkeypatch.setattr(ths, "secret", lambda k: "fake_key_combined")
+
+    clock = _VirtualClock(concurrency=ths.INDEX_MAX_WORKERS)
+    monkeypatch.setattr(ths.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(ths.time, "sleep", clock.sleep)
+
+    sectors_710 = [
+        {"thscode": f"88{i:04d}.TI", "name": f"组合板块{i}"} for i in range(710)
+    ]
+
+    def fake_httpx_combined(url, params=None, headers=None, timeout=None):
+        req = httpx.Request("GET", url)
+        if url.endswith("catalog/ths-index-list"):
+            data = sectors_710 if (params or {}).get("tag") == "industry" else []
+            return httpx.Response(
+                200, json={"code": 0, "data": {"item": data}}, request=req
+            )
+        if url.endswith("prices/historical-batch"):
+            codes = tuple((params or {}).get("thscodes", "").split(","))
+            if "000001.SH" in codes:
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "item": [
+                                {"thscode": c, "item": [_make_bar(DAY)]} for c in codes
+                            ]
+                        },
+                    },
+                    request=req,
+                )
+            if failure_mode == "http_429_ra10":
+                return httpx.Response(429, headers={"Retry-After": "10"}, request=req)
+            clock.add_latency(15.0)
+            raise httpx.ReadTimeout("batch read timed out")
+        if url.endswith("constituents/ths-stock-list"):
+            if failure_mode == "http_429_ra10":
+                return httpx.Response(429, headers={"Retry-After": "10"}, request=req)
+            clock.add_latency(15.0)
+            raise httpx.ReadTimeout("constituent read timed out")
+        raise AssertionError(url)
+
+    monkeypatch.setattr(ths.httpx, "get", fake_httpx_combined)
+
+    with db.market() as m:
+        m.execute("delete from index_daily_bars")
+        m.execute("delete from sector_constituents")
+        # Seed 55 sectors with 20 trading days ending on PREV + cached constituents so leaders() has Top 20 to sync
+        open_prev_20 = _seed_trading_days(m, PREV, 20)
+        bar_rows = []
+        const_rows = []
+        for idx in range(55):
+            code = f"88{idx:04d}.TI"
+            name = f"组合板块{idx}"
+            for d_i, d_str in enumerate(open_prev_20):
+                close = 1000.0 + d_i * (1.0 + idx * 0.15)
+                bar_rows.append(
+                    (
+                        code,
+                        name,
+                        "INDUSTRY",
+                        d_str,
+                        close,
+                        close,
+                        close,
+                        close,
+                        1e5,
+                        1e8,
+                    )
+                )
+            const_rows.append((code, name, f"68{idx:04d}.SH", PREV))
+        m.executemany(
+            "insert or replace into index_daily_bars values (?,?,?,?,?,?,?,?,?,?)",
+            bar_rows,
+        )
+        m.executemany(
+            "insert or replace into sector_constituents values (?,?,?,?)",
+            const_rows,
+        )
+
+        ths.indexes(m, DAY)
+        indexes_elapsed = clock.elapsed_wall
+        result = ths.leaders(m, DAY, {"680054.SH"}, refresh=True)
+        total_elapsed = clock.elapsed_wall
+
+    assert indexes_elapsed <= ths.INDEX_RETRY_BUDGET_SEC + 15.0
+    assert (total_elapsed - indexes_elapsed) <= ths.CONSTITUENTS_SYNC_BUDGET_SEC + 15.0
+    assert total_elapsed < 300.0
+    assert "680054.SH" in result
+    assert result["680054.SH"][0] == "组合板块54"
