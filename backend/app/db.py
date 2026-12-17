@@ -6,7 +6,7 @@ import threading
 import time
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta
-from decimal import ROUND_HALF_UP
+from decimal import ROUND_HALF_UP, InvalidOperation
 from decimal import Decimal as D
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -179,6 +179,23 @@ def money(v, unit="0.01"):
     return str(D(str(v)).quantize(D(unit), rounding=ROUND_HALF_UP))
 
 
+def format_price(v, min_decimals=2, max_decimals=4):
+    if max_decimals < min_decimals:
+        max_decimals = min_decimals
+    unit = D("1") if max_decimals == 0 else D("1").scaleb(-max_decimals)
+    q = D(str(v)).quantize(unit, rounding=ROUND_HALF_UP)
+    if q == 0:
+        q = D(0).quantize(unit)
+    text = f"{q:f}"
+    if "." not in text:
+        return text
+    int_part, frac_part = text.split(".", 1)
+    trimmed = frac_part.rstrip("0")
+    if len(trimmed) < min_decimals:
+        trimmed = trimmed.ljust(min_decimals, "0")
+    return f"{int_part}.{trimmed}" if trimmed else int_part
+
+
 def settings(c):
     return one(c, "select * from system_settings")
 
@@ -201,14 +218,45 @@ def require(r):
     return r
 
 
+_PLAIN_DECIMAL_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
+_PRICE_DECIMAL_RE = re.compile(r"^[0-9]{1,14}(?:\.[0-9]{1,4})?$")
+_MONEY_DECIMAL_RE = re.compile(r"^[0-9]{1,14}(?:\.[0-9]{1,2})?$")
+
+
+def price_amount(v, key, label="成交价格"):
+    invalid_msg = f"请填写大于 0 的{label}"
+    if not isinstance(v, str):
+        raise Error(camel(key), invalid_msg)
+    s = v.strip()
+    if not s or not _PLAIN_DECIMAL_RE.fullmatch(s):
+        raise Error(camel(key), invalid_msg)
+    try:
+        num = D(s)
+    except InvalidOperation:
+        raise Error(camel(key), invalid_msg) from None
+    if not num.is_finite() or num <= 0:
+        raise Error(camel(key), invalid_msg)
+    if not _PRICE_DECIMAL_RE.fullmatch(s):
+        raise Error(camel(key), "价格最多支持 4 位小数")
+    return num
+
+
 def amount(v, key, zero=False):
-    if (
-        not isinstance(v, str)
-        or not re.fullmatch(r"[0-9]{1,14}(?:\.[0-9]{1,2})?", v)
-        or (not zero and D(v) == 0)
-    ):
-        raise Error(camel(key), "请输入有效金额，最多两位小数")
-    return D(v)
+    invalid_msg = "请填写非负金额" if zero else "请填写大于 0 的有效金额"
+    if not isinstance(v, str):
+        raise Error(camel(key), invalid_msg)
+    s = v.strip()
+    if not s or not _PLAIN_DECIMAL_RE.fullmatch(s):
+        raise Error(camel(key), invalid_msg)
+    try:
+        num = D(s)
+    except InvalidOperation:
+        raise Error(camel(key), invalid_msg) from None
+    if not num.is_finite() or (num < 0 if zero else num <= 0):
+        raise Error(camel(key), invalid_msg)
+    if not _MONEY_DECIMAL_RE.fullmatch(s):
+        raise Error(camel(key), "金额最多支持 2 位小数")
+    return num
 
 
 def stock(code):
