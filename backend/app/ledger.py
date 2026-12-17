@@ -415,18 +415,25 @@ def view(c, p):
             latest = None
     basis = D(p["total_cost_basis"])
     value = D(latest) * p["total_shares"] if latest else basis
-    return dto(p) | dict(
-        latestPrice=latest,
-        sellableShares=free,
-        frozenShares=p["total_shares"] - free,
-        holdingTradingDays=days,
-        marketValue=money(value),
-        unrealizedPnl=money(value - basis),
-        unrealizedPnlPct=pct(value - basis, basis),
-        dayChangePct=p["latest_change_pct"],
-        nearStopLossWarning=bool(
-            latest and D(latest) <= D(p["stop_loss_price"]) * D("1.02")
-        ),
+    from . import radar
+
+    enrichment = radar.position_radar_enrichment(c, code, p["name"])
+    return (
+        dto(p)
+        | dict(
+            latestPrice=latest,
+            sellableShares=free,
+            frozenShares=p["total_shares"] - free,
+            holdingTradingDays=days,
+            marketValue=money(value),
+            unrealizedPnl=money(value - basis),
+            unrealizedPnlPct=pct(value - basis, basis),
+            dayChangePct=p["latest_change_pct"],
+            nearStopLossWarning=bool(
+                latest and D(latest) <= D(p["stop_loss_price"]) * D("1.02")
+            ),
+        )
+        | enrichment
     )
 
 

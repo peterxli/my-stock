@@ -1,9 +1,10 @@
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
-from . import backup_service, config, funnel, ledger, news, paper
+from . import backup_service, config, funnel, ledger, news, paper, radar
 from .adapters import ths
 from .adapters.quote_router import Router
 from .db import (
@@ -154,13 +155,15 @@ def emit(
     *,
     job_name=None,
     news_id=None,
+    dedup_key=None,
+    trade_date_override=None,
     **extra,
 ):
-    day = today()
-    key = f"{day}:{code or 'SYS'}:{signal}"
-    if news_id:
+    day = trade_date_override or today()
+    key = dedup_key or f"{day}:{code or 'SYS'}:{signal}"
+    if news_id and not dedup_key:
         key = f"{day}:{code}:NEWS:{news_id}"
-    if job_name:
+    if job_name and not dedup_key:
         key += f":{job_name}"
     with db(True) as c:
         if (job_name or news_id) and one(
@@ -507,11 +510,12 @@ def brief(k, label):
         count = c.execute(
             "select count(*) from alert_logs where trade_date=?", (today(),)
         ).fetchone()[0]
+        radar_appendix = radar.brief_radar_appendix(c, k)
     plan = "休战防守" if level == "RED" else names or "暂无达标股，建议观望"
     emit(
         "BRIEF_" + k.upper(),
         label,
-        f"实盘浮盈亏 {overview['totalUnrealizedPnl']} 元，今日警报 {count} 条。{plan}。",
+        f"实盘浮盈亏 {overview['totalUnrealizedPnl']} 元，今日警报 {count} 条。{plan}。{radar_appendix}",
         queue="BRIEF",
     )
 
@@ -720,3 +724,58 @@ def schedule():
         funnel_future = pool.submit(job, "job_eod_sync", sync_eod, day, attempt)
     if t >= "15:15" and (attempt := due("job_paper_close")):
         settle_paper_close(day, attempt)
+    if (
+        os.getenv("MY_STOCK_RADAR_SCHEDULER", os.getenv("MY_STOCK_SCHEDULER", "1"))
+        != "0"
+    ):
+        schedule_radar(day, t, jobs)
+
+
+_radar_last_intraday_ts = 0.0
+
+
+def schedule_radar(day=None, t=None, jobs=None):
+    """Fault-isolated V2.0 radar scheduling (08:45 premarket / 15:45 postmarket / intraday poll)."""
+    global _radar_last_intraday_ts
+    try:
+        clock = now()
+        day = day or today()
+        t = t or clock.strftime("%H:%M")
+        with db() as c:
+            rcfg = radar.radar_settings_row(c)
+            if jobs is None:
+                history = rows(
+                    c,
+                    "select job_name,status,created_at from system_job_logs where trade_date=? order by id",
+                    day,
+                )
+                jobs = {}
+                for row in history:
+                    jobs.setdefault(row["job_name"], []).append(row)
+        pre_time = rcfg.get("premarket_batch_time") or "08:45"
+        post_time = rcfg.get("postmarket_batch_time") or "15:45"
+        interval_sec = max(5, int(rcfg.get("intraday_interval_min") or 15)) * 60
+
+        def _run_radar_job(mode):
+            run = radar.begin_radar_run(mode)
+            res = radar.execute_radar_run(run["id"], mode=mode, use_external=True)
+            return res["status"]
+
+        if t >= pre_time and not any(
+            r["status"] == "SUCCESS" for r in jobs.get("job_radar_premarket", [])
+        ):
+            job("job_radar_premarket", lambda: _run_radar_job("PREMARKET"), day, 1)
+        if t >= post_time and not any(
+            r["status"] == "SUCCESS" for r in jobs.get("job_radar_postmarket", [])
+        ):
+            job("job_radar_postmarket", lambda: _run_radar_job("POSTMARKET"), day, 1)
+        if (
+            session() == "TRADING"
+            and not paused
+            and (time.time() - _radar_last_intraday_ts) >= interval_sec
+        ):
+            _radar_last_intraday_ts = time.time()
+            pool.submit(_run_radar_job, "INTRADAY")
+    except Exception:
+        # Strict V1.0 fault isolation: V2.0 scheduler errors MUST NEVER affect V1.0 jobs
+        pass

@@ -412,14 +412,14 @@ def test_settings(client, storage, caplog):
 
 
 def test_contract(client):
-    assert main.contract["info"]["version"] == "1.0.3"
+    assert main.contract["info"]["version"] == "2.0.0"
     paths = {
         (r.path, r.operation_id) for r in main.app.routes if r.path.startswith(API)
     }
     assert (
-        len(main.schemas) == 96
-        and len(main.contract["paths"]) == 40
-        and len(paths) == 45
+        len(main.schemas) == 134
+        and len(main.contract["paths"]) == 62
+        and len(paths) == 70
     )
     for path, ops in main.contract["paths"].items():
         for method, op in ops.items():
@@ -450,10 +450,10 @@ def test_db(storage):
             c.execute(
                 "select count(*) from sqlite_master where type='table' and name not like 'sqlite_%'"
             ).fetchone()[0]
-            == 21
+            == 32
         )
     with db.market() as m:
-        assert len(m.execute("show tables").fetchall()) == 7
+        assert len(m.execute("show tables").fetchall()) == 9
         path = str(storage / "dump.parquet")
         m.execute(
             "copy (select '600519.SH' thscode, ?::bigint date_ms,10 open_price,11 high_price,9 low_price,10 close_price,100 volume,1000 turnover) to '"
