@@ -111,28 +111,28 @@ COMMODITY_META: dict[str, dict] = {
     "CL=F": dict(
         name="WTI原油",
         unit="美元/桶",
-        benefit=["油气开采", "油服工程"],
+        benefit=["油气开采及服务", "油气开采", "油服工程"],
         pressure=["航空运输", "基础化工下游"],
         keywords=["原油", "油价", "石油", "crude", "oil"],
     ),
     "BZ=F": dict(
         name="布伦特原油",
         unit="美元/桶",
-        benefit=["油气开采", "油服工程"],
+        benefit=["油气开采及服务", "油气开采", "油服工程"],
         pressure=["航空运输", "基础化工下游"],
         keywords=["原油", "布伦特", "brent"],
     ),
     "SC0": dict(
         name="原油主连",
         unit="元/桶",
-        benefit=["油气开采", "油服工程"],
+        benefit=["油气开采及服务", "油气开采", "油服工程"],
         pressure=["航空运输", "基础化工下游"],
         keywords=["原油", "油气"],
     ),
     "NG=F": dict(
         name="天然气",
         unit="美元/百万英热",
-        benefit=["燃气", "油气开采"],
+        benefit=["燃气", "油气开采及服务", "油气开采"],
         pressure=["化肥化工"],
         keywords=["天然气", "燃气", "natural gas"],
     ),
@@ -153,7 +153,7 @@ COMMODITY_META: dict[str, dict] = {
     "SA0": dict(
         name="纯碱主连",
         unit="元/吨",
-        benefit=["基础化工", "纯碱"],
+        benefit=["化学原料", "化学制品", "基础化工", "纯碱"],
         pressure=["玻璃制造"],
         keywords=["纯碱", "化工"],
     ),
@@ -200,23 +200,86 @@ US_TECH_META: dict[str, tuple[str, list[str]]] = {
 }
 
 SECTOR_SYNONYMS: dict[str, list[str]] = {
-    "氧化铝": ["工业金属", "铝", "有色金属"],
-    "电解铝": ["工业金属", "铝", "有色金属"],
-    "铝业": ["工业金属", "铝", "有色金属"],
-    "铝": ["工业金属", "铝", "有色金属"],
-    "有色铝": ["工业金属", "铝", "有色金属"],
-    "铝土矿": ["工业金属", "铝", "有色金属"],
+    "氧化铝": ["工业金属", "有色金属", "铝"],
+    "电解铝": ["工业金属", "有色金属", "铝"],
+    "铝业": ["工业金属", "有色金属", "铝"],
+    "铝": ["工业金属", "有色金属", "铝"],
+    "工业金属": ["工业金属", "有色金属"],
+    "有色铝": ["工业金属", "有色金属", "铝"],
+    "铝土矿": ["工业金属", "有色金属", "铝"],
     "黄金": ["贵金属", "黄金"],
     "白银": ["贵金属", "白银"],
-    "铜": ["工业金属", "铜", "有色金属"],
-    "碳酸锂": ["锂矿", "能源金属"],
-    "原油": ["油气开采", "石油石化"],
-    "算力": ["算力", "光模块", "服务器", "通信设备", "半导体"],
-    "算力中心": ["算力", "光模块", "服务器", "通信设备"],
-    "数据中心": ["算力", "光模块", "服务器", "通信设备"],
-    "ai算力": ["算力", "光模块", "服务器", "半导体"],
-    "半导体": ["半导体", "集成电路", "存储芯片"],
+    "贵金属": ["贵金属"],
+    "铜": ["工业金属", "有色金属", "铜"],
+    "碳酸锂": ["能源金属", "锂矿"],
+    "石油": ["油气开采及服务", "油气开采", "石油石化"],
+    "原油": ["油气开采及服务", "油气开采", "石油石化"],
+    "油气": ["油气开采及服务", "油气开采", "石油石化"],
+    "化工": ["化学原料", "化学制品", "基础化工"],
+    "化学": ["化学原料", "化学制品", "基础化工"],
+    "算力": [
+        "算力",
+        "人工智能",
+        "算力租赁",
+        "东数西算(算力)",
+        "IT服务",
+        "计算机设备",
+        "光模块",
+        "服务器",
+        "通信设备",
+        "半导体",
+    ],
+    "ai": [
+        "人工智能",
+        "算力",
+        "算力租赁",
+        "东数西算(算力)",
+        "IT服务",
+        "计算机设备",
+        "半导体",
+    ],
+    "人工智能": [
+        "人工智能",
+        "算力",
+        "算力租赁",
+        "东数西算(算力)",
+        "IT服务",
+        "计算机设备",
+    ],
+    "算力中心": [
+        "算力",
+        "算力租赁",
+        "东数西算(算力)",
+        "IT服务",
+        "计算机设备",
+        "光模块",
+        "服务器",
+        "通信设备",
+    ],
+    "数据中心": [
+        "算力",
+        "东数西算(算力)",
+        "IT服务",
+        "计算机设备",
+        "光模块",
+        "服务器",
+        "通信设备",
+    ],
+    "ai算力": [
+        "算力",
+        "人工智能",
+        "算力租赁",
+        "东数西算(算力)",
+        "IT服务",
+        "计算机设备",
+        "光模块",
+        "服务器",
+        "半导体",
+    ],
+    "半导体": ["半导体", "存储芯片", "集成电路"],
+    "芯片": ["半导体", "存储芯片", "集成电路"],
     "存储芯片": ["存储芯片", "半导体"],
+    "集成电路": ["半导体", "集成电路", "存储芯片"],
     "光模块": ["光模块", "通信设备", "算力"],
     "航运": ["航运港口"],
     "白酒": ["白酒", "食品饮料"],
@@ -512,13 +575,34 @@ _STOCK_CODE_RE = re.compile(
     r"(?<![0-9])(?:[036][0-9]{5}|[489][0-9]{5})(?:\.(?:SH|SZ|BJ))?(?![0-9])", re.I
 )
 
-# Concurrency guards
+# Concurrency guards & batch limits
 _RUN_LOCK = threading.Lock()
 _SANDBOX_LOCK = threading.Lock()
 _SANDBOX_INFLIGHT = False
 _SANDBOX_LAST_TS: float | None = None
 SANDBOX_COOLDOWN_SEC = 15.0
 _sandbox_clock = time.monotonic
+MAX_LLM_CALLS_PER_BATCH = 12
+RADAR_BATCH_TIMEOUT_SEC = 180.0
+MIN_CROWDING_HISTORY_DAYS = 5
+
+
+def try_acquire_run_lock() -> bool:
+    """Non-blocking acquisition of the global radar single-flight run lock."""
+    return _RUN_LOCK.acquire(blocking=False)
+
+
+def release_run_lock() -> None:
+    """Safely release the global radar single-flight run lock."""
+    try:
+        _RUN_LOCK.release()
+    except RuntimeError:
+        pass
+
+
+def is_run_locked() -> bool:
+    """Return True if a radar batch run currently holds the single-flight lock."""
+    return _RUN_LOCK.locked()
 
 
 def reset_sandbox_lock():
@@ -856,9 +940,9 @@ def compute_macro_snapshot(
     elif tnx_bp >= 8.0:
         score -= 1
 
-    # 3. China Assets (^HXC / ^HSTECH average of available)
+    # 3. China Assets (^HXC / HSTECH.HK average of available, compatible with legacy ^HSTECH)
     hxc = yahoo_data.get("^HXC")
-    hstech = yahoo_data.get("^HSTECH")
+    hstech = yahoo_data.get("HSTECH.HK") or yahoo_data.get("^HSTECH")
     hxc_chg = hxc.get("change_1d_pct") if hxc else None
     hstech_chg = hstech.get("change_1d_pct") if hstech else None
     china_vals = [v for v in (hxc_chg, hstech_chg) if v is not None]
@@ -1225,7 +1309,7 @@ def compute_sector_crowding(
     history_days = len(hist)
 
     def _percentile(window: int) -> float | None:
-        if history_days < 30:
+        if history_days < MIN_CROWDING_HISTORY_DAYS:
             return None
         sample = hist[:window]
         le_count = sum(
@@ -1245,7 +1329,7 @@ def compute_sector_crowding(
             vol_ratio = round(avg5 / avg20, 2)
 
     active_p = p250 if window_days == 250 and p250 is not None else p120
-    if history_days < 30 or active_p is None:
+    if history_days < MIN_CROWDING_HISTORY_DAYS or active_p is None:
         stage = "NEW_CONCEPT"
     elif active_p >= overheat_pct or (
         active_p >= 75.0 and upper_shadow_pullback_pct >= 2.0
@@ -1282,6 +1366,250 @@ def compute_sector_crowding(
         tuple(rec.values()),
     )
     return crowding_dto(rec, window_days=window_days)
+
+
+def sync_sector_crowding_from_duckdb(
+    c,
+    m,
+    *,
+    trade_date: str | None = None,
+) -> int:
+    """Vectorized DuckDB sync: backfill sector_turnover_history from index_daily_bars + daily_bars
+    and compute crowding metrics for all real THS industry/concept sectors into SQLite radar_sector_crowding.
+    Works seamlessly even when available history < 120 days (e.g. 82 trading days) as long as >= 5 days.
+    """
+    day = trade_date or today()
+    # 1. Vectorized backfill of sector_turnover_history from index_daily_bars + daily_bars
+    m.execute(
+        """
+        INSERT OR REPLACE INTO sector_turnover_history
+          (sector_code, sector_name, trade_date, close, change_1d_pct,
+           turnover, market_total_turnover, turnover_share_pct)
+        WITH mkt AS (
+          SELECT trade_date, SUM(turnover) AS market_total_turnover
+          FROM daily_bars
+          WHERE turnover IS NOT NULL AND turnover > 0
+          GROUP BY trade_date
+        ),
+        idx_bars AS (
+          SELECT
+            i.index_code AS sector_code,
+            i.index_name AS sector_name,
+            i.trade_date,
+            i.close,
+            LAG(i.close) OVER (PARTITION BY i.index_code ORDER BY i.trade_date) AS prev_close,
+            i.turnover,
+            COALESCE(m.market_total_turnover, 0.0) AS market_total_turnover
+          FROM index_daily_bars i
+          LEFT JOIN mkt m ON m.trade_date = i.trade_date
+          WHERE i.index_type != 'BROAD'
+            AND i.turnover IS NOT NULL
+            AND i.turnover > 0
+        )
+        SELECT
+          sector_code,
+          sector_name,
+          trade_date,
+          close,
+          CASE WHEN prev_close IS NOT NULL AND prev_close > 0 AND close IS NOT NULL
+               THEN ROUND(((close / prev_close) - 1.0) * 100.0, 4)
+               ELSE NULL END AS change_1d_pct,
+          turnover,
+          market_total_turnover,
+          CASE WHEN market_total_turnover > 0
+               THEN ROUND(turnover * 100.0 / market_total_turnover, 4)
+               ELSE 0.0 END AS turnover_share_pct
+        FROM idx_bars
+        WHERE market_total_turnover > 0
+        """
+    )
+
+    target_row = m.execute(
+        "SELECT MAX(trade_date) FROM sector_turnover_history WHERE trade_date <= ?",
+        [day],
+    ).fetchone()
+    target_day = str(target_row[0]) if target_row and target_row[0] else None
+    if not target_day:
+        fallback_row = m.execute(
+            "SELECT MAX(trade_date) FROM sector_turnover_history"
+        ).fetchone()
+        target_day = str(fallback_row[0]) if fallback_row and fallback_row[0] else None
+    if not target_day:
+        return 0
+
+    # 2. Vectorized crowding percentile & 5d/20d volume ratio across all sectors on target_day
+    metric_rows = rows(
+        m,
+        """
+        WITH ranked AS (
+          SELECT
+            s.sector_code,
+            s.sector_name,
+            s.trade_date,
+            s.close,
+            s.change_1d_pct,
+            s.turnover,
+            s.market_total_turnover,
+            s.turnover_share_pct,
+            ROW_NUMBER() OVER (PARTITION BY s.sector_code ORDER BY s.trade_date DESC) AS rn
+          FROM sector_turnover_history s
+          WHERE s.trade_date <= ?
+        ),
+        cur AS (
+          SELECT
+            r.sector_code,
+            r.sector_name,
+            r.trade_date,
+            r.close,
+            r.change_1d_pct,
+            r.turnover,
+            r.market_total_turnover,
+            r.turnover_share_pct,
+            i.high AS cur_high
+          FROM ranked r
+          LEFT JOIN index_daily_bars i
+            ON i.index_code = r.sector_code AND i.trade_date = r.trade_date
+          WHERE r.trade_date = ?
+        ),
+        agg AS (
+          SELECT
+            c.sector_code,
+            COUNT(*) AS history_days,
+            SUM(CASE WHEN r.rn <= 120 THEN 1 ELSE 0 END) AS cnt_120,
+            SUM(CASE WHEN r.rn <= 120 AND r.turnover_share_pct <= c.turnover_share_pct THEN 1 ELSE 0 END) AS le_120,
+            SUM(CASE WHEN r.rn <= 250 THEN 1 ELSE 0 END) AS cnt_250,
+            SUM(CASE WHEN r.rn <= 250 AND r.turnover_share_pct <= c.turnover_share_pct THEN 1 ELSE 0 END) AS le_250,
+            AVG(CASE WHEN r.rn <= 5 THEN r.turnover END) AS avg5_turn,
+            AVG(CASE WHEN r.rn <= 20 THEN r.turnover END) AS avg20_turn
+          FROM cur c
+          JOIN ranked r ON r.sector_code = c.sector_code AND r.rn <= 250
+          GROUP BY c.sector_code
+        )
+        SELECT
+          c.sector_code,
+          c.sector_name,
+          c.trade_date,
+          c.close,
+          c.change_1d_pct,
+          c.turnover,
+          c.market_total_turnover,
+          c.turnover_share_pct,
+          c.cur_high,
+          a.history_days,
+          a.cnt_120,
+          a.le_120,
+          a.cnt_250,
+          a.le_250,
+          a.avg5_turn,
+          a.avg20_turn
+        FROM cur c
+        JOIN agg a ON a.sector_code = c.sector_code
+        """,
+        target_day,
+        target_day,
+    )
+    if not metric_rows:
+        return 0
+
+    cfg = radar_settings_row(c)
+    overheat_pct = float(cfg["crowding_overheat_pct"])
+    window_days = int(cfg["crowding_window_days"])
+
+    # Count recent 3-day catalyst events per sector name
+    since_day = (date.fromisoformat(target_day) - timedelta(days=3)).isoformat()
+    cat_counts: dict[str, int] = {}
+    for ev in rows(
+        c,
+        "SELECT anchored_sectors_json FROM radar_catalyst_events WHERE trade_date >= ?",
+        since_day,
+    ):
+        for s_name in json.loads(ev.get("anchored_sectors_json") or "[]"):
+            if s_name:
+                cat_counts[s_name] = cat_counts.get(s_name, 0) + 1
+
+    # Also preserve existing catalyst_count on target_day if higher
+    for existing in rows(
+        c,
+        "SELECT sector_name, catalyst_count FROM radar_sector_crowding WHERE trade_date = ?",
+        target_day,
+    ):
+        s_name = existing["sector_name"]
+        cat_counts[s_name] = max(
+            cat_counts.get(s_name, 0), int(existing.get("catalyst_count") or 0)
+        )
+
+    ts = stamp()
+    batch_params = []
+    for row in metric_rows:
+        hist_days = int(row["history_days"] or 0)
+        p120 = (
+            round(int(row["le_120"]) * 100.0 / int(row["cnt_120"]), 2)
+            if hist_days >= MIN_CROWDING_HISTORY_DAYS and int(row["cnt_120"] or 0) > 0
+            else None
+        )
+        p250 = (
+            round(int(row["le_250"]) * 100.0 / int(row["cnt_250"]), 2)
+            if hist_days >= MIN_CROWDING_HISTORY_DAYS and int(row["cnt_250"] or 0) > 0
+            else None
+        )
+        vol_ratio = None
+        if (
+            hist_days >= 5
+            and row.get("avg5_turn") is not None
+            and row.get("avg20_turn")
+            and float(row["avg20_turn"]) > 0
+        ):
+            vol_ratio = round(float(row["avg5_turn"]) / float(row["avg20_turn"]), 2)
+
+        upper_shadow_pct = 0.0
+        cur_high = row.get("cur_high")
+        cur_close = row.get("close")
+        if cur_high and cur_close and float(cur_high) > float(cur_close) > 0:
+            upper_shadow_pct = (
+                (float(cur_high) - float(cur_close)) / float(cur_high)
+            ) * 100.0
+
+        active_p = p250 if window_days == 250 and p250 is not None else p120
+        if hist_days < MIN_CROWDING_HISTORY_DAYS or active_p is None:
+            stage = "NEW_CONCEPT"
+        elif active_p >= overheat_pct or (active_p >= 75.0 and upper_shadow_pct >= 2.0):
+            stage = "OVERHEATED"
+        elif active_p < 50.0 and vol_ratio is not None and vol_ratio >= 1.15:
+            stage = "LURKING"
+        else:
+            stage = "MAIN_DIVERGENCE"
+
+        chg1d = row.get("change_1d_pct")
+        sec_name = row["sector_name"]
+        batch_params.append(
+            (
+                target_day,
+                row["sector_code"],
+                sec_name,
+                money(chg1d) if chg1d is not None else None,
+                money(row["turnover"]),
+                money(row["market_total_turnover"]),
+                money(row["turnover_share_pct"]),
+                money(p120) if p120 is not None else None,
+                money(p250) if p250 is not None else None,
+                money(vol_ratio) if vol_ratio is not None else None,
+                hist_days,
+                stage,
+                cat_counts.get(sec_name, 0),
+                ts,
+            )
+        )
+
+    c.executemany(
+        """INSERT OR REPLACE INTO radar_sector_crowding (
+            trade_date, sector_code, sector_name, change_1d_pct, turnover,
+            market_total_turnover, turnover_share_pct, percentile_120d,
+            percentile_250d, volume_ratio_5_20, history_days, crowding_stage,
+            catalyst_count, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        batch_params,
+    )
+    return len(batch_params)
 
 
 # =============================================================================
@@ -1383,15 +1711,80 @@ def _strip_stock_codes(text: str) -> str:
 
 
 def _get_real_local_sectors(m) -> dict[str, str]:
-    """Return {sector_name: sector_code} from DuckDB real THS sector_constituents."""
-    res = rows(m, "select distinct sector_code, sector_name from sector_constituents")
-    return {r["sector_name"]: r["sector_code"] for r in res if r.get("sector_name")}
+    """Return {sector_name: sector_code} from DuckDB real THS index_daily_bars + sector_constituents."""
+    catalog: dict[str, str] = {}
+    for r in rows(
+        m,
+        "select distinct index_code as sector_code, index_name as sector_name from index_daily_bars where index_type != 'BROAD'",
+    ):
+        if r.get("sector_name") and r.get("sector_code"):
+            catalog[r["sector_name"]] = r["sector_code"]
+    for r in rows(
+        m, "select distinct sector_code, sector_name from sector_constituents"
+    ):
+        if r.get("sector_name") and r.get("sector_code"):
+            catalog[r["sector_name"]] = r["sector_code"]
+    return catalog
+
+
+def ensure_sector_constituents(
+    m,
+    sector_names: list[str],
+    *,
+    http_get=None,
+    max_sectors: int = 3,
+) -> int:
+    """On-demand sync of real THS sector constituents into DuckDB sector_constituents (offline safe)."""
+    if not sector_names:
+        return 0
+    if not config.secret("ths_api_key") and http_get is None:
+        return 0
+    real_sectors = _get_real_local_sectors(m)
+    synced = 0
+    attempted = 0
+    day_str = today()
+
+    for sec_name in dict.fromkeys(sector_names):
+        if attempted >= max_sectors:
+            break
+        existing_cnt = m.execute(
+            "select count(*) from sector_constituents where sector_name=?",
+            [sec_name],
+        ).fetchone()
+        if existing_cnt and int(existing_cnt[0]) > 0:
+            continue
+        sec_code = real_sectors.get(sec_name)
+        if not sec_code:
+            continue
+        attempted += 1
+        try:
+            members = radar_sources.fetch_ths_index_constituents(
+                sec_code,
+                http_get=http_get,
+                sleep_fn=lambda _: None,
+            )
+        except Exception as exc:
+            _LOG.warning(
+                "[radar:constituents] 按需同步板块 %s(%s) 成分股降级: %s",
+                sec_name,
+                sec_code,
+                sanitize(str(exc)),
+            )
+            continue
+        if not members:
+            continue
+        m.executemany(
+            "insert or replace into sector_constituents (sector_code, sector_name, thscode, updated_at) values (?,?,?,?)",
+            [(sec_code, sec_name, item["thscode"], day_str) for item in members],
+        )
+        synced += len(members)
+    return synced
 
 
 def resolve_real_sectors(
     candidate_names: list[str], real_sectors: dict[str, str]
 ) -> list[str]:
-    """Anchor sector names strictly against local THS real sector_constituents; discard hallucinated ones."""
+    """Anchor sector names strictly against local real THS sector catalog; discard hallucinated ones."""
     resolved: list[str] = []
     seen: set[str] = set()
     real_names = list(real_sectors.keys())
@@ -1401,7 +1794,7 @@ def resolve_real_sectors(
         if not name:
             continue
         matched: list[str] = []
-        # 1. Exact match
+        # 1. Exact match in local real THS catalog
         if name in real_sectors:
             matched.append(name)
         else:
@@ -1409,10 +1802,13 @@ def resolve_real_sectors(
             syn_targets = (
                 SECTOR_SYNONYMS.get(name.lower()) or SECTOR_SYNONYMS.get(name) or []
             )
-            for target in syn_targets:
-                if target in real_sectors:
-                    matched.append(target)
-                else:
+            exact_syn = [t for t in syn_targets if t in real_sectors]
+            if exact_syn:
+                matched.extend(exact_syn)
+            else:
+                for target in syn_targets:
+                    if len(target) < 2:
+                        continue
                     for rn in real_names:
                         if target in rn or rn in target:
                             matched.append(rn)
@@ -1742,6 +2138,19 @@ def score_sector_candidates(
            where sc.sector_name in (select unnest(?::varchar[]))""",
         anchored_sectors,
     )
+    if not constituents:
+        if ensure_sector_constituents(m, anchored_sectors) > 0:
+            constituents = rows(
+                m,
+                """select sc.sector_code, sc.sector_name, d.code, d.thscode, d.name, d.board,
+                          d.list_date, d.is_st, d.is_delisting,
+                          f.latest_net_profit, f.has_loss_warning, f.has_regulatory_risk
+                   from sector_constituents sc
+                   join dim_stocks d on d.thscode = sc.thscode
+                   left join stock_fundamental_risks f on f.thscode = d.thscode
+                   where sc.sector_name in (select unnest(?::varchar[]))""",
+                anchored_sectors,
+            )
     if not constituents:
         return [], [], []
 
@@ -2574,7 +2983,53 @@ def backfill_sandbox_returns(as_of_date: str | None = None) -> int:
 # =============================================================================
 
 
-def stock_checkup(c, code: str) -> dict:
+_STOCK_KEYWORD_SECTORS: tuple[tuple[tuple[str, ...], list[str]], ...] = (
+    (("铝", "氧化铝", "电解铝", "铝业"), ["工业金属", "有色金属"]),
+    (("铜", "铜业", "铜矿"), ["工业金属", "有色金属"]),
+    (("黄金", "金矿", "白银", "贵金属"), ["贵金属"]),
+    (("锂", "锂业", "锂矿"), ["能源金属", "有色金属"]),
+    (("石油", "油气", "石化", "油服"), ["油气开采及服务", "油气开采", "石油石化"]),
+    (("化工", "化学", "纯碱", "氯碱"), ["化学原料", "化学制品", "基础化工"]),
+    (("芯片", "半导", "微电", "集成电路", "存储"), ["半导体", "存储芯片"]),
+    (
+        ("算力", "光模块", "服务器", "人工智能"),
+        ["算力", "人工智能", "通信设备", "计算机设备"],
+    ),
+    (("航运", "海运", "港口", "远洋"), ["航运港口"]),
+    (("茅台", "五粮液", "酒", "窖"), ["白酒", "食品饮料"]),
+)
+
+_KNOWN_STOCK_SECTORS: dict[str, list[str]] = {
+    "600219": ["工业金属", "有色金属"],  # 南山铝业
+}
+
+
+def _infer_stock_sectors(
+    code: str,
+    name: str,
+    real_sectors: dict[str, str],
+    crowding_sectors: set[str],
+) -> list[str]:
+    """Infer real local THS sectors for a stock when sector_constituents has not been populated yet."""
+    candidates: list[str] = []
+    if code in _KNOWN_STOCK_SECTORS:
+        candidates.extend(_KNOWN_STOCK_SECTORS[code])
+    low_name = (name or "").lower()
+    for keywords, secs in _STOCK_KEYWORD_SECTORS:
+        if any(kw in low_name for kw in keywords):
+            candidates.extend(secs)
+    for meta in COMMODITY_META.values():
+        if any(kw in low_name for kw in meta.get("keywords", [])):
+            candidates.extend(meta.get("benefit", []))
+    if not candidates:
+        return []
+    combined_catalog = dict(real_sectors)
+    for sec in crowding_sectors:
+        combined_catalog.setdefault(sec, sec)
+    return resolve_real_sectors(list(dict.fromkeys(candidates)), combined_catalog)
+
+
+def stock_checkup(c, code: str, *, http_get=None) -> dict:
     """Reverse industry wind & hidden-mine checkup for a single A-share stock."""
     info = stock(code)
     rad_cfg = radar_settings_row(c)
@@ -2588,7 +3043,26 @@ def stock_checkup(c, code: str) -> dict:
             "select distinct sector_name from sector_constituents where thscode=?",
             info["thscode"],
         )
-    sectors = [r["sector_name"] for r in sec_rows]
+        sectors = [r["sector_name"] for r in sec_rows]
+        if not sectors:
+            real_sectors = _get_real_local_sectors(m)
+            crowding_names = {
+                r["sector_name"]
+                for r in rows(
+                    c, "select distinct sector_name from radar_sector_crowding"
+                )
+            }
+            inferred = _infer_stock_sectors(
+                code, info["name"], real_sectors, crowding_names
+            )
+            if inferred:
+                ensure_sector_constituents(m, inferred, http_get=http_get)
+                sec_rows = rows(
+                    m,
+                    "select distinct sector_name from sector_constituents where thscode=?",
+                    info["thscode"],
+                )
+                sectors = [r["sector_name"] for r in sec_rows] or inferred
 
     # Crowding for primary sector
     sec_crowding = None
@@ -2892,6 +3366,14 @@ def stock_checkup(c, code: str) -> dict:
     )
 
 
+def get_stock_checkup(code_or_c, code: str | None = None, *, http_get=None) -> dict:
+    """Convenience alias supporting both get_stock_checkup(code) and get_stock_checkup(c, code)."""
+    if code is None:
+        with db() as c:
+            return stock_checkup(c, code_or_c, http_get=http_get)
+    return stock_checkup(code_or_c, code, http_get=http_get)
+
+
 def position_radar_enrichment(c, code: str, name: str) -> dict:
     """Non-invasive enrichment for V1.0 PortfolioPositionDto (radarBadges + upstreamCommodityHint)."""
     try:
@@ -3142,6 +3624,53 @@ def dispatch_intraday_radar_alerts(
 # =============================================================================
 
 
+_HIGH_PRIORITY_KEYWORDS = (
+    "涨价",
+    "提价",
+    "去库",
+    "仓单",
+    "减产",
+    "停产",
+    "扩产",
+    "缺口",
+    "并购",
+    "氧化铝",
+    "算力",
+    "数据中心",
+    "光模块",
+    "hbm",
+    "存储",
+    "半导体",
+    "capex",
+    "8-k",
+    "强共振",
+    "百亿",
+)
+
+
+def _is_high_priority_candidate(item: dict) -> bool:
+    if item.get("source_type") in ("SEC_8K", "THS_TOPIC", "THS_ANOMALY", "COMMODITY"):
+        return True
+    text = f"{item.get('original_title') or ''} {item.get('original_snippet') or ''}".lower()
+    return any(kw in text for kw in _HIGH_PRIORITY_KEYWORDS)
+
+
+def _sort_catalyst_candidates(items: list[dict]) -> list[dict]:
+    """Sort kept news items by: holding_related DESC -> high-weight/S-tier candidate DESC -> published_at DESC."""
+    by_time_desc = sorted(
+        items,
+        key=lambda x: str(x.get("published_at") or ""),
+        reverse=True,
+    )
+    return sorted(
+        by_time_desc,
+        key=lambda x: (
+            0 if x.get("holding_related") else 1,
+            0 if _is_high_priority_candidate(x) else 1,
+        ),
+    )
+
+
 def begin_radar_run(mode: str = "FULL") -> dict:
     if mode not in ("PREMARKET", "POSTMARKET", "INTRADAY", "FULL"):
         raise Error("mode", "无效的雷达运行模式")
@@ -3158,25 +3687,87 @@ def begin_radar_run(mode: str = "FULL") -> dict:
         return run_dto(one(c, "select * from radar_runs where id=?", run_id))
 
 
-def execute_radar_run(
-    run_id: int, mode: str = "FULL", use_external: bool = True
+def run_radar_batch(
+    mode: str = "FULL",
+    use_external: bool = True,
+    *,
+    _lock_acquired: bool = False,
 ) -> dict:
-    """Execute full/premarket/postmarket/intraday radar pipeline with complete fault isolation."""
+    """Single-flight entry point: acquire lock (unless already held by caller), create & run radar batch."""
+    acquired_here = False
+    if not _lock_acquired:
+        if not try_acquire_run_lock():
+            raise Error(
+                "radar",
+                "产业风口雷达批处理正在运行中，请稍候",
+                "TASK_CONFLICT",
+                409,
+            )
+        acquired_here = True
+    try:
+        run = begin_radar_run(mode)
+        return execute_radar_run(
+            run["id"],
+            mode=mode,
+            use_external=use_external,
+            _lock_acquired=True,
+        )
+    finally:
+        if acquired_here:
+            release_run_lock()
+
+
+def execute_radar_run(
+    run_id: int,
+    mode: str = "FULL",
+    use_external: bool = True,
+    *,
+    _lock_acquired: bool = False,
+) -> dict:
+    """Execute full/premarket/postmarket/intraday radar pipeline with single-flight lock & bounded timeout."""
+    acquired_here = False
+    if not _lock_acquired:
+        if not try_acquire_run_lock():
+            with db(True) as c:
+                update(
+                    c,
+                    "radar_runs",
+                    dict(
+                        status="FAILED",
+                        error_message="产业风口雷达批处理正在运行中，请稍候",
+                        finished_at=stamp(),
+                    ),
+                    "id=?",
+                    run_id,
+                )
+                return run_dto(one(c, "select * from radar_runs where id=?", run_id))
+        acquired_here = True
+
     day = today()
     raw_items: list[dict] = []
     llm_calls = 0
     events_created = 0
     alerts_sent = 0
     partial_errors: list[str] = []
+    deadline = time.monotonic() + RADAR_BATCH_TIMEOUT_SEC
+
+    def _over_budget() -> bool:
+        return time.monotonic() >= deadline
 
     try:
         with db() as c:
             cfg = radar_settings_row(c)
+            sys_cfg = settings(c)
             us_symbols = json.loads(cfg["us_tech_symbols_json"] or "[]")
             held_codes, held_names, held_sectors, held_comm_kw = _get_user_exposure(c)
 
         # 1. Yahoo global macro + commodities + 9 US tech benchmarks
-        if use_external and cfg["yahoo_enabled"] and mode in ("PREMARKET", "FULL"):
+        if (
+            use_external
+            and cfg["yahoo_enabled"]
+            and mode in ("PREMARKET", "FULL")
+            and not _over_budget()
+        ):
             try:
                 all_yahoo = list(
                     dict.fromkeys(
@@ -3224,25 +3815,31 @@ def execute_radar_run(
 
         # 2. THS public futures + news
         if use_external and mode in ("POSTMARKET", "INTRADAY", "FULL"):
-            try:
-                ths_comms = radar_sources.fetch_ths_futures(day)
-                if ths_comms:
-                    evaluated = [
-                        evaluate_commodity_signal(item, cfg, held_sectors, held_names)
-                        for item in ths_comms
-                    ]
-                    with db(True) as c:
-                        save_commodity_signals(c, evaluated)
-            except Exception as exc:
-                partial_errors.append(f"THS期货降级:{type(exc).__name__}")
+            if not _over_budget():
+                try:
+                    ths_comms = radar_sources.fetch_ths_futures(day)
+                    if ths_comms:
+                        evaluated = [
+                            evaluate_commodity_signal(
+                                item, cfg, held_sectors, held_names
+                            )
+                            for item in ths_comms
+                        ]
+                        with db(True) as c:
+                            save_commodity_signals(c, evaluated)
+                except Exception as exc:
+                    partial_errors.append(f"THS期货降级:{type(exc).__name__}")
 
-            try:
-                raw_items.extend(radar_sources.fetch_ths_news(mode=mode))
-            except Exception as exc:
-                partial_errors.append(f"THS快讯降级:{type(exc).__name__}")
+            if not _over_budget():
+                try:
+                    raw_items.extend(
+                        radar_sources.fetch_ths_news(mode=mode, trade_date=day)
+                    )
+                except Exception as exc:
+                    partial_errors.append(f"THS快讯降级:{type(exc).__name__}")
 
         # 3. SEC EDGAR 8-K (silently paused if no valid email UA)
-        if use_external and mode in ("PREMARKET", "FULL"):
+        if use_external and mode in ("PREMARKET", "FULL") and not _over_budget():
             try:
                 raw_items.extend(
                     radar_sources.fetch_sec_8k(
@@ -3253,17 +3850,18 @@ def execute_radar_run(
                 partial_errors.append(f"SEC异常:{type(exc).__name__}")
 
         # 4. Global RSS
-        if use_external and cfg["rss_enabled"]:
+        if use_external and cfg["rss_enabled"] and not _over_budget():
             try:
                 raw_items.extend(radar_sources.fetch_rss_sources(True))
             except Exception as exc:
                 partial_errors.append(f"RSS异常:{type(exc).__name__}")
 
-        # 5. AKShare calendars
+        # 5. Eastmoney zero-dependency public calendars
         if (
             use_external
             and cfg["akshare_enabled"]
             and mode in ("PREMARKET", "POSTMARKET", "FULL")
+            and not _over_budget()
         ):
             ok, _ = radar_sources.fetch_akshare_calendars(
                 list(held_codes) if held_codes else None
@@ -3271,7 +3869,36 @@ def execute_radar_run(
             if not ok:
                 partial_errors.append("日历源降级缓存")
 
-        # 6. Local noise filter (>=85% reduction) + Two-stage reasoning for kept items
+        # 5b. Vectorized DuckDB sector crowding sync (POSTMARKET/FULL always; PREMARKET if missing/stale)
+        if mode in ("PREMARKET", "POSTMARKET", "FULL") and not _over_budget():
+            try:
+                with db(True) as c, market() as m:
+                    need_sync = mode in ("POSTMARKET", "FULL")
+                    if not need_sync:
+                        latest_crowd = one(
+                            c, "select max(trade_date) d from radar_sector_crowding"
+                        ).get("d")
+                        latest_idx_row = m.execute(
+                            "select max(trade_date) from index_daily_bars where index_type != 'BROAD' and turnover > 0"
+                        ).fetchone()
+                        latest_idx = (
+                            str(latest_idx_row[0])
+                            if latest_idx_row and latest_idx_row[0]
+                            else None
+                        )
+                        if latest_idx and (
+                            not latest_crowd or latest_crowd < latest_idx
+                        ):
+                            need_sync = True
+                    if need_sync:
+                        sync_sector_crowding_from_duckdb(c, m, trade_date=day)
+            except Exception as exc:
+                _LOG.warning(
+                    "[radar:crowding_sync] 板块拥挤度同步异常: %s", sanitize(str(exc))
+                )
+                partial_errors.append(f"拥挤度同步异常:{type(exc).__name__}")
+
+        # 6. Local noise filter (>=85% reduction) + Two-stage reasoning (strictly <= 12 LLM calls/batch)
         kept, stats = filter_raw_news(
             raw_items,
             held_codes=held_codes,
@@ -3281,18 +3908,37 @@ def execute_radar_run(
         )
 
         new_s_events = []
+        llm_configured = bool(
+            (sys_cfg.get("llm_base_url") or "").strip()
+            and (sys_cfg.get("llm_model_name") or "").strip()
+        )
+        llm_attempts = 0
+        new_sector_hits: dict[str, int] = {}
+
         with db(True) as c, market() as m:
-            for item in kept[:20]:
-                if one(
+            unseen = [
+                item
+                for item in kept
+                if not one(
                     c,
                     "select id from radar_catalyst_events where external_id=?",
                     item["external_id"],
-                ):
-                    continue
+                )
+            ]
+            prioritized = _sort_catalyst_candidates(unseen)
+
+            for item in prioritized[:20]:
+                if _over_budget():
+                    partial_errors.append("批处理达到时间上限已提前收尾")
+                    break
+                force_fallback = llm_attempts >= MAX_LLM_CALLS_PER_BATCH
+                if llm_configured and not force_fallback:
+                    llm_attempts += 1
                 stage1 = analyze_catalyst_stage1(
                     c,
                     m,
                     f"{item['original_title']} {item.get('original_snippet', '')}",
+                    force_local_fallback=force_fallback,
                 )
                 if stage1["llm_used"]:
                     llm_calls += 1
@@ -3340,6 +3986,8 @@ def execute_radar_run(
                     ),
                 )
                 events_created += 1
+                for sec_name in anchored:
+                    new_sector_hits[sec_name] = new_sector_hits.get(sec_name, 0) + 1
                 if stage1["tier"] == "S":
                     new_s_events.append(
                         dict(
@@ -3352,12 +4000,23 @@ def execute_radar_run(
                         )
                     )
 
+            if new_sector_hits:
+                latest_crowd_day = one(
+                    c, "select max(trade_date) d from radar_sector_crowding"
+                ).get("d")
+                if latest_crowd_day:
+                    for sec_name, delta in new_sector_hits.items():
+                        c.execute(
+                            "update radar_sector_crowding set catalyst_count = catalyst_count + ?, updated_at=? where trade_date=? and sector_name=?",
+                            (delta, stamp(), latest_crowd_day, sec_name),
+                        )
+
         # 7. Sandbox 1/3/5/10d backfill on postmarket/full
-        if mode in ("POSTMARKET", "FULL"):
+        if mode in ("POSTMARKET", "FULL") and not _over_budget():
             backfill_sandbox_returns(day)
 
         # 8. Intraday restrained push
-        if mode == "INTRADAY" and new_s_events:
+        if mode == "INTRADAY" and new_s_events and not _over_budget():
             push_res = dispatch_intraday_radar_alerts([], new_s_events, trade_date=day)
             alerts_sent = push_res["sentHolding"] + push_res["sentSTier"]
 
@@ -3396,6 +4055,9 @@ def execute_radar_run(
                 run_id,
             )
             return run_dto(one(c, "select * from radar_runs where id=?", run_id))
+    finally:
+        if acquired_here:
+            release_run_lock()
 
 
 # =============================================================================

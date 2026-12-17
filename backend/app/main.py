@@ -233,13 +233,36 @@ def dispatch(op, q, r, method):
     if op == "triggerRadarRun":
         mode = r.get("mode", "FULL")
         use_external = r.get("use_external", True)
-        run = radar.begin_radar_run(mode)
-        threading.Thread(
-            target=radar.execute_radar_run,
-            args=(run["id"], mode, use_external),
-            daemon=True,
-        ).start()
-        return run
+        if not radar.try_acquire_run_lock():
+            raise Error(
+                "radar",
+                "产业风口雷达批处理正在运行中，请稍候",
+                "TASK_CONFLICT",
+                409,
+            )
+        try:
+            run = radar.begin_radar_run(mode)
+
+            def _run_triggered():
+                try:
+                    radar.execute_radar_run(
+                        run["id"],
+                        mode=mode,
+                        use_external=use_external,
+                        _lock_acquired=True,
+                    )
+                finally:
+                    radar.release_run_lock()
+
+            threading.Thread(
+                target=_run_triggered,
+                name=f"radar-manual-{run['id']}",
+                daemon=True,
+            ).start()
+            return run
+        except Exception:
+            radar.release_run_lock()
+            raise
     if op == "testRadarSource":
         return radar_sources.test_source_connectivity(
             r["source"],

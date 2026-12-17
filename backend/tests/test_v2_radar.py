@@ -1524,3 +1524,851 @@ def test_openapi_v2_all_70_routes_and_25_radar_schema_validation(client, monkeyp
 
     # Zero torch in main process
     assert "torch" not in sys.modules
+
+
+# =============================================================================
+# Self-Heal R1 Regression Tests (Fixes 1–6)
+# =============================================================================
+
+
+def test_r1_sentinel_no_partial_loop_and_failed_cooldown_and_cap(monkeypatch):
+    monkeypatch.setenv("MY_STOCK_RADAR_SCHEDULER", "1")
+    calls: list[str] = []
+
+    def fake_batch(mode="FULL", use_external=True, *, _lock_acquired=False):
+        calls.append(mode)
+        if mode == "PREMARKET":
+            return dict(status="PARTIAL")
+        return dict(status="FAILED")
+
+    monkeypatch.setattr(radar, "run_radar_batch", fake_batch)
+    monkeypatch.setattr(sentinel, "actions", lambda: None)
+
+    # 1. Premarket returns PARTIAL -> logged as WARN -> 5 more ticks MUST NEVER re-run premarket
+    for minute in (45, 46, 47, 50, 55, 59):
+        dt = db.datetime(2026, 12, 16, 8, minute, tzinfo=db.TZ)
+        sentinel.tick(now=dt)
+        assert sentinel.wait_radar_jobs(timeout=5.0)
+    assert calls == ["PREMARKET"]
+    with db.db() as c:
+        pre_logs = db.rows(
+            c,
+            "select status from system_job_logs where job_name='job_radar_premarket' and trade_date=? order by id",
+            DAY,
+        )
+    assert [r["status"] for r in pre_logs] == ["WARN"]
+
+    # 2. Postmarket returns FAILED -> 30-min cooldown + daily max 2 attempts
+    monkeypatch.setattr(sentinel, "settle_paper_close", lambda *a, **kw: None)
+    calls.clear()
+    # 15:45 -> attempt 1 (FAILED)
+    sentinel.tick(now=db.datetime(2026, 12, 16, 15, 45, tzinfo=db.TZ))
+    assert sentinel.wait_radar_jobs(timeout=5.0)
+    assert calls == ["POSTMARKET"]
+
+    # 16:00 (+15m) & 16:14 (+29m) -> inside 30-min cooldown, MUST NOT retry
+    for h, m in ((16, 0), (16, 14)):
+        sentinel.tick(now=db.datetime(2026, 12, 16, h, m, tzinfo=db.TZ))
+        assert sentinel.wait_radar_jobs(timeout=5.0)
+    assert len(calls) == 1
+
+    # 16:15 (+30m) -> attempt 2 (FAILED)
+    sentinel.tick(now=db.datetime(2026, 12, 16, 16, 15, tzinfo=db.TZ))
+    assert sentinel.wait_radar_jobs(timeout=5.0)
+    assert len(calls) == 2
+
+    # 16:50 (+35m) & 17:30 (+75m) -> daily cap (2) reached, MUST NOT retry again
+    for h, m in ((16, 50), (17, 30)):
+        sentinel.tick(now=db.datetime(2026, 12, 16, h, m, tzinfo=db.TZ))
+        assert sentinel.wait_radar_jobs(timeout=5.0)
+    assert len(calls) == 2
+
+
+def test_r1_sentinel_async_nonblocking_and_intraday_interval(monkeypatch):
+    import threading
+
+    monkeypatch.setenv("MY_STOCK_RADAR_SCHEDULER", "1")
+    monkeypatch.setattr(sentinel, "actions", lambda: None)
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def slow_batch(mode="FULL", use_external=True, *, _lock_acquired=False):
+        calls.append(mode)
+        started.set()
+        release.wait(timeout=5.0)
+        return dict(status="SUCCESS")
+
+    monkeypatch.setattr(radar, "run_radar_batch", slow_batch)
+
+    # First tick dispatches premarket asynchronously in < 50ms
+    t0 = time.monotonic()
+    sentinel.tick(now=db.datetime(2026, 12, 16, 8, 45, tzinfo=db.TZ))
+    elapsed_1 = time.monotonic() - t0
+    assert elapsed_1 < 0.05
+    assert started.wait(timeout=2.0)
+    assert radar.is_run_locked()
+
+    # Second tick while batch is running must skip immediately (< 50ms) and NOT spawn a second run
+    t1 = time.monotonic()
+    sentinel.tick(now=db.datetime(2026, 12, 16, 8, 46, tzinfo=db.TZ))
+    elapsed_2 = time.monotonic() - t1
+    assert elapsed_2 < 0.05
+    assert calls == ["PREMARKET"]
+
+    release.set()
+    assert sentinel.wait_radar_jobs(timeout=5.0)
+    assert not radar.is_run_locked()
+
+    # Intraday interval enforcement (default 15 minutes during TRADING session only)
+    intraday_calls: list[str] = []
+
+    def fast_batch(mode="FULL", use_external=True, *, _lock_acquired=False):
+        intraday_calls.append(mode)
+        return dict(status="SUCCESS")
+
+    monkeypatch.setattr(radar, "run_radar_batch", fast_batch)
+
+    for h, m in (
+        (10, 0),  # runs #1
+        (10, 5),  # skipped (<15m)
+        (10, 14),  # skipped (<15m)
+        (10, 15),  # runs #2
+        (10, 20),  # skipped (<15m)
+        (12, 0),  # closed lunch break -> skipped
+        (13, 0),  # runs #3
+    ):
+        sentinel.tick(now=db.datetime(2026, 12, 16, h, m, tzinfo=db.TZ))
+        assert sentinel.wait_radar_jobs(timeout=5.0)
+    assert intraday_calls == ["INTRADAY", "INTRADAY", "INTRADAY"]
+
+
+def test_r1_single_flight_lock_409_exception_release_and_lifespan_recovery(
+    client, monkeypatch
+):
+    from fastapi.testclient import TestClient
+
+    # 1. Holding _RUN_LOCK -> POST /api/v1/radar/runs/trigger returns 409 TASK_CONFLICT with 0 zombie rows
+    assert radar.try_acquire_run_lock()
+    try:
+        resp = client.post(
+            API + "/radar/runs/trigger", json={"mode": "FULL", "useExternal": False}
+        )
+        assert resp.status_code == 409
+        assert resp.json()["code"] == "TASK_CONFLICT"
+        with db.db() as c:
+            assert db.rows(c, "select * from radar_runs") == []
+    finally:
+        radar.release_run_lock()
+    assert not radar.is_run_locked()
+
+    # 2. Exception inside run_radar_batch marks radar_runs FAILED with finished_at and releases _RUN_LOCK
+    monkeypatch.setattr(
+        radar,
+        "_get_user_exposure",
+        lambda c: (_ for _ in ()).throw(RuntimeError("internal crash")),
+    )
+    failed = radar.run_radar_batch(mode="FULL", use_external=False)
+    assert failed["status"] == "FAILED"
+    assert failed["finishedAt"] is not None
+    assert "RuntimeError" in (failed["errorMessage"] or "")
+    assert not radar.is_run_locked()
+    # Lock can be acquired cleanly again
+    assert radar.try_acquire_run_lock()
+    radar.release_run_lock()
+
+    # 3. Lifespan startup cleanup recovers zombie radar_runs & radar_kronos_tasks
+    with db.db(True) as c:
+        zombie_run_id = db.insert(
+            c,
+            "radar_runs",
+            dict(mode="FULL", status="RUNNING", started_at=db.stamp()),
+        )
+        db.insert(
+            c,
+            "radar_kronos_tasks",
+            dict(
+                task_id="zombie-pending",
+                code="600519",
+                status="PENDING",
+                created_at=db.stamp(),
+            ),
+        )
+        db.insert(
+            c,
+            "radar_kronos_tasks",
+            dict(
+                task_id="zombie-running",
+                code="600519",
+                status="RUNNING",
+                created_at=db.stamp(),
+            ),
+        )
+
+    with TestClient(main.app):
+        pass
+
+    with db.db() as c:
+        z_run = db.one(c, "select * from radar_runs where id=?", zombie_run_id)
+        t_pend = db.one(
+            c, "select * from radar_kronos_tasks where task_id='zombie-pending'"
+        )
+        t_run = db.one(
+            c, "select * from radar_kronos_tasks where task_id='zombie-running'"
+        )
+    assert (
+        z_run["status"] == "FAILED"
+        and z_run["error_message"] == "服务重启"
+        and z_run["finished_at"] is not None
+    )
+    assert (
+        t_pend["status"] == "FAILED"
+        and t_pend["error_message"] == "服务重启"
+        and t_pend["finished_at"] is not None
+    )
+    assert (
+        t_run["status"] == "FAILED"
+        and t_run["error_message"] == "服务重启"
+        and t_run["finished_at"] is not None
+    )
+
+
+def test_r1_ths_public_news_and_futures_param_contracts(monkeypatch):
+    monkeypatch.setattr(config, "secret", lambda k: "fake-ths-key")
+    recorded: list[tuple[str, dict]] = []
+
+    class MockResp:
+        def __init__(self, payload):
+            self.status_code = 200
+            self._payload = payload
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._payload
+
+    def mock_ths_get(url, params=None, **kw):
+        path = url.split("/api/", 1)[1]
+        recorded.append((path, dict(params or {})))
+        if path == "news/flash/list":
+            tag = (params or {}).get("tag_id")
+            return MockResp(
+                {
+                    "code": 0,
+                    "data": {
+                        "items": [
+                            {
+                                "id": f"fl-{tag}",
+                                "seq": "682579071",
+                                "title": f"栏目{tag}氧化铝涨价快讯",
+                                "summary": "现货偏紧",
+                                "encoded_url": "https://news.10jqka.com.cn/20261216/abc.shtml",
+                                "create_time_ms": 1796471231000,
+                            }
+                        ]
+                    },
+                }
+            )
+        if path == "news/topic/hot-list":
+            return MockResp(
+                {
+                    "code": 0,
+                    "data": {
+                        "items": [
+                            {
+                                "id": "5093",
+                                "title": "AI算力需求拉动存储链",
+                                "propagation_chain": "显存瓶颈->存储扩容",
+                                "url": "https://news.10jqka.com.cn/deep-topic/1",
+                                "source_updated_at": "2026-12-16 10:45:09",
+                            }
+                        ]
+                    },
+                }
+            )
+        if path == "news/anomaly/analysis":
+            return MockResp(
+                {
+                    "code": 0,
+                    "data": {
+                        "items": [
+                            {
+                                "analysis_id": "22017513",
+                                "tag_name": "大涨",
+                                "key_word_list": ["AI算力需求预期", "低库存"],
+                                "analysis_content": "金属低库存叠加算力需求预期推升行情",
+                                "link_url": "https://flow.10jqka.com.cn/app/anomaly_analysis/",
+                                "first_publish_time": 1796222223390,
+                            }
+                        ]
+                    },
+                }
+            )
+        if path == "futures/contracts/main-continuous-list":
+            return MockResp(
+                {
+                    "code": 0,
+                    "data": {
+                        "item": [
+                            {
+                                "thscode": "AL.L8",
+                                "ticker": "AL",
+                                "variety_code": "AL",
+                                "name": "沪铝主连",
+                            }
+                        ]
+                    },
+                }
+            )
+        if path == "futures/basis/main-continuous-latest":
+            return MockResp(
+                {
+                    "code": 0,
+                    "data": {
+                        "item": [
+                            {
+                                "thscode": "AL.L8",
+                                "ticker": "AL",
+                                "close_basis": 180.0,
+                                "average_close_basis": 120.0,
+                            }
+                        ]
+                    },
+                }
+            )
+        if path == "futures/prices/daily":
+            return MockResp(
+                {
+                    "code": 0,
+                    "data": {
+                        "item": [
+                            {
+                                "timestamp": 1797292800000,
+                                "open_price": 20500,
+                                "high_price": 20800,
+                                "low_price": 20400,
+                                "close_price": 20700,
+                                "volume": 100000,
+                            },
+                            {
+                                "timestamp": 1797379200000,
+                                "open_price": 20700,
+                                "high_price": 21300,
+                                "low_price": 20650,
+                                "close_price": 21250,
+                                "volume": 120000,
+                            },
+                        ]
+                    },
+                }
+            )
+        if path == "futures/warehouse-receipts/historical":
+            return MockResp(
+                {
+                    "code": 0,
+                    "data": {
+                        "item": [
+                            {"date": "2026-12-10", "amount": 200000},
+                            {"date": "2026-12-16", "amount": 185000},
+                        ]
+                    },
+                }
+            )
+        raise AssertionError(f"Unexpected THS path: {path}")
+
+    # Pass topic_limit=25 to verify strict clamping to 1..10
+    news_items = radar_sources.fetch_ths_news(
+        mode="FULL", topic_limit=25, trade_date=DAY, http_get=mock_ths_get
+    )
+    flash_calls = [p for path, p in recorded if path == "news/flash/list"]
+    assert len(flash_calls) == 4
+    assert {p["tag_id"] for p in flash_calls} == {21103, 33775, 21111, 21107}
+    assert all(p == {"tag_id": p["tag_id"], "seq": "0"} for p in flash_calls)
+
+    topic_calls = [p for path, p in recorded if path == "news/topic/hot-list"]
+    assert topic_calls == [{"limit": 10}]
+
+    anomaly_calls = [p for path, p in recorded if path == "news/anomaly/analysis"]
+    assert len(anomaly_calls) == 1
+    assert set(anomaly_calls[0].keys()) == {"begin_date", "end_date"}
+    assert anomaly_calls[0]["begin_date"] == "2026-12-14"
+    assert anomaly_calls[0]["end_date"] == DAY
+
+    src_types = {x["source_type"] for x in news_items}
+    assert src_types == {"THS_FLASH", "THS_TOPIC", "THS_ANOMALY"}
+    assert any("AI算力需求预期" in x["original_title"] for x in news_items)
+
+    # Verify futures param contracts
+    recorded.clear()
+    fut_items = radar_sources.fetch_ths_futures(trade_date=DAY, http_get=mock_ths_get)
+    assert len(fut_items) == 1
+    assert fut_items[0]["symbol"] == "AL0"
+    assert fut_items[0]["basis_value"] == "180.00"
+    assert float(fut_items[0]["receipt_5d_change_pct"]) < -5.0
+    call_map = dict(recorded)
+    assert call_map["futures/contracts/main-continuous-list"] == {}
+    assert call_map["futures/basis/main-continuous-latest"] == {}
+    assert call_map["futures/prices/daily"] == {"thscode": "AL.L8"}
+    assert set(call_map["futures/warehouse-receipts/historical"].keys()) == {
+        "thscode",
+        "start_date",
+        "end_date",
+    }
+    assert call_map["futures/warehouse-receipts/historical"]["thscode"] == "AL.L8"
+
+    # Constituents public paths allowed by guard
+    assert (
+        radar_sources.assert_public_ths_path("a-share-index/constituents")
+        == "a-share-index/constituents"
+    )
+    assert (
+        radar_sources.assert_public_ths_path(
+            "a-share-index/constituents/ths-stock-list"
+        )
+        == "a-share-index/constituents/ths-stock-list"
+    )
+
+
+def test_r1_eastmoney_calendar_hstech_and_rss_hardening(client):
+    # 1. Zero-dependency Eastmoney calendar (RPT_LIFT_STAGE + RPT_PUBLIC_BS_APPOIN including code=9201)
+    em_calls: list[dict] = []
+
+    class EmResp:
+        def __init__(self, payload):
+            self.status_code = 200
+            self._payload = payload
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._payload
+
+    def mock_em_get(url, params=None, headers=None, **kw):
+        assert "datacenter-web.eastmoney.com" in url
+        assert headers and "Mozilla/5.0" in headers.get("User-Agent", "")
+        em_calls.append(dict(params or {}))
+        rn = (params or {}).get("reportName")
+        if rn == "RPT_LIFT_STAGE":
+            return EmResp(
+                {
+                    "success": True,
+                    "code": 0,
+                    "result": {
+                        "data": [
+                            {
+                                "SECURITY_CODE": "600219",
+                                "SECURITY_NAME_ABBR": "南山铝业",
+                                "FREE_DATE": "2026-12-30 00:00:00",
+                                "FREE_SHARES": 50000,
+                                "FREE_RATIO": 0.0823,
+                                "TOTAL_RATIO": 0.0512,
+                            },
+                            {
+                                "SECURITY_CODE": "600519",
+                                "SECURITY_NAME_ABBR": "贵州茅台",
+                                "FREE_DATE": "2027-01-05 00:00:00",
+                                "FREE_SHARES": 1000,
+                                "FREE_RATIO": 0.015,
+                                "TOTAL_RATIO": 0.012,
+                            },
+                        ]
+                    },
+                }
+            )
+        if rn == "RPT_PUBLIC_BS_APPOIN":
+            # Eastmoney empty-result envelope code=9201 MUST be treated as normal UP!
+            return EmResp(
+                {
+                    "version": None,
+                    "result": None,
+                    "success": False,
+                    "message": "返回数据为空",
+                    "code": 9201,
+                }
+            )
+        raise AssertionError(f"Unexpected reportName: {rn}")
+
+    ok, updated = radar_sources.fetch_akshare_calendars(
+        ["600219", "600519"], http_get=mock_em_get
+    )
+    assert ok is True and updated == 2
+    assert "akshare" not in sys.modules
+    with db.db() as c:
+        health = db.one(
+            c, "select * from radar_source_health where source_key='AKSHARE'"
+        )
+        cal_219, ok_219 = radar_sources.get_cached_calendar(c, "600219")
+        cal_519, ok_519 = radar_sources.get_cached_calendar(c, "600519")
+    assert health["status"] == "UP"
+    assert ok_219 is True and cal_219["unlock_ratio_pct"] == "8.23"
+    assert cal_219["unlock_date"] == "2026-12-30"
+    assert ok_519 is True and cal_519["unlock_ratio_pct"] == "1.50"
+
+    # Case B: empty RPT_LIFT_STAGE (9201) + upcoming earnings appointment in RPT_PUBLIC_BS_APPOIN
+    def mock_em_earnings(url, params=None, headers=None, **kw):
+        rn = (params or {}).get("reportName")
+        if rn == "RPT_LIFT_STAGE":
+            return EmResp(
+                {
+                    "result": None,
+                    "success": False,
+                    "message": "返回数据为空",
+                    "code": 9201,
+                }
+            )
+        return EmResp(
+            {
+                "success": True,
+                "code": 0,
+                "result": {
+                    "data": [
+                        {
+                            "SECURITY_CODE": "600519",
+                            "SECURITY_NAME_ABBR": "贵州茅台",
+                            "REPORT_DATE": "2026-12-31 00:00:00",
+                            "FIRST_APPOINT_DATE": "2026-12-22 00:00:00",
+                            "ACTUAL_PUBLISH_DATE": None,
+                        }
+                    ]
+                },
+            }
+        )
+
+    ok2, _ = radar_sources.fetch_akshare_calendars(
+        ["600519"], http_get=mock_em_earnings
+    )
+    assert ok2 is True
+    with db.db() as c:
+        cal_519_b, ok_519_b = radar_sources.get_cached_calendar(c, "600519")
+    assert ok_519_b is True
+    assert cal_519_b["next_earnings_date"] == "2026-12-22"
+    assert cal_519_b["earnings_trading_days_left"] == 4
+
+    # 2. Yahoo HSTECH.HK default symbol + legacy ^HSTECH compatibility
+    assert "HSTECH.HK" in radar_sources.YAHOO_MACRO_SYMBOLS
+    assert "^HSTECH" not in radar_sources.YAHOO_MACRO_SYMBOLS
+    snap_new = radar.compute_macro_snapshot(
+        {"HSTECH.HK": dict(latest_price=4800.0, change_1d_pct=2.2)},
+        ["^SOX"],
+        trade_date=DAY,
+    )
+    assert snap_new["hstech_change_pct"] == "2.20"
+    snap_legacy = radar.compute_macro_snapshot(
+        {"^HSTECH": dict(latest_price=4500.0, change_1d_pct=1.7)},
+        ["^SOX"],
+        trade_date=DAY,
+    )
+    assert snap_legacy["hstech_change_pct"] == "1.70"
+
+    # 3. AMD RSS headers, follow_redirects, UTF-8 BOM + namespaces, and 5MB cap isolation
+    with db.db(True) as c:
+        c.execute("update radar_rss_sources set enabled=0")
+        c.execute(
+            "update radar_rss_sources set enabled=1 where url like '%ir.amd.com%'"
+        )
+        big_id = db.insert(
+            c,
+            "radar_rss_sources",
+            dict(
+                name="超大响应测试源",
+                url="https://oversized.invalid/feed.xml",
+                category="CUSTOM",
+                is_preset=0,
+                enabled=1,
+            ),
+        )
+
+    amd_bom_xml = (
+        b"\xef\xbb\xbf"
+        b'<?xml version="1.0" encoding="UTF-8" ?>'
+        b"<!-- Generated on Thu, 17 Dec 2026 06:02:15 -0500 -->"
+        b'<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:content="http://purl.org/rss/1.0/modules/content/">'
+        b"<channel><title>AMD Press Releases</title>"
+        b"<item>"
+        b"<title>AMD Unveils Next-Gen Instinct AI Accelerators</title>"
+        b"<link>https://ir.amd.com/news-releases/1</link>"
+        b"<description>Data center GPU expansion</description>"
+        b"<dc:date>2026-12-16T10:00:00Z</dc:date>"
+        b"</item></channel></rss>"
+    )
+    seen_rss_kw: list[dict] = []
+
+    class RssResp:
+        def __init__(self, content: bytes):
+            self.content = content
+            self.headers = {"content-length": str(len(content))}
+
+        def raise_for_status(self):
+            pass
+
+    def mock_rss_get(url, **kw):
+        seen_rss_kw.append(kw)
+        if "oversized.invalid" in url:
+            return RssResp(b"x" * (radar_sources.RSS_MAX_BYTES + 128))
+        return RssResp(amd_bom_xml)
+
+    rss_items = radar_sources.fetch_rss_sources(True, http_get=mock_rss_get)
+    assert len(rss_items) == 1
+    assert (
+        "AMD Unveils Next-Gen Instinct AI Accelerators"
+        in rss_items[0]["original_title"]
+    )
+    assert all(
+        kw.get("follow_redirects") is True
+        and "Mozilla/5.0" in (kw.get("headers") or {}).get("User-Agent", "")
+        for kw in seen_rss_kw
+    )
+    with db.db() as c:
+        big_row = db.one(c, "select * from radar_rss_sources where id=?", big_id)
+    assert big_row["consecutive_failures"] == 1
+    assert "5MB" in (big_row["last_error_msg"] or "")
+
+
+def test_r1_duckdb_82d_crowding_sync_600219_checkup_and_llm_12_cap(monkeypatch):
+    # 1. Seed 82 trading days (< 120d!) in DuckDB index_daily_bars + daily_bars
+    real_sector_defs = [
+        ("881168.TI", "工业金属", "INDUSTRY", 300_000_000.0),
+        ("881114.TI", "有色金属", "INDUSTRY", 280_000_000.0),
+        ("881121.TI", "半导体", "INDUSTRY", 450_000_000.0),
+        ("881169.TI", "贵金属", "INDUSTRY", 220_000_000.0),
+        ("881107.TI", "油气开采及服务", "INDUSTRY", 260_000_000.0),
+        ("885728.TI", "人工智能", "CONCEPT", 520_000_000.0),
+    ]
+    with db.market() as m:
+        open_82 = [
+            str(r[0])
+            for r in m.execute(
+                "select trade_date from trading_calendar where is_open and trade_date<=? order by trade_date desc limit 82",
+                [DAY],
+            ).fetchall()
+        ][::-1]
+        assert len(open_82) == 82
+
+        # Seed 600219 in dim_stocks WITHOUT seeding sector_constituents
+        m.execute(
+            "insert or replace into dim_stocks values ('600219.SH','600219','南山铝业','NSLY','MAIN','1999-12-23',false,false,now())"
+        )
+        for idx, d_str in enumerate(open_82):
+            m.execute(
+                "insert or replace into daily_bars values ('600219.SH',?,4.0,4.1,3.9,4.05,100000,10000000000.0)",
+                [d_str],
+            )
+            for scode, sname, stype, base_turn in real_sector_defs:
+                # Ramp up last 5 days for 工业金属 so volume_ratio_5_20 > 1.15
+                turn = (
+                    base_turn * (1.4 if idx >= 77 else 0.95 + (idx % 10) * 0.02)
+                    if sname == "工业金属"
+                    else base_turn * (0.9 + (idx / 82.0) * 0.3)
+                )
+                close = 1000.0 + idx * 1.5
+                m.execute(
+                    "insert or replace into index_daily_bars values (?,?,?,?,?,?,?,?,?,?)",
+                    [
+                        scode,
+                        sname,
+                        stype,
+                        d_str,
+                        close * 0.99,
+                        close * 1.005,
+                        close * 0.985,
+                        close,
+                        1000000.0,
+                        turn,
+                    ],
+                )
+
+        # Verify vectorized crowding sync handles 82d (< 120d) cleanly
+        with db.db(True) as c:
+            synced_cnt = radar.sync_sector_crowding_from_duckdb(c, m, trade_date=DAY)
+            assert synced_cnt == len(real_sector_defs)
+            hist_cnt = m.execute(
+                "select count(*) from sector_turnover_history"
+            ).fetchone()[0]
+            assert hist_cnt == len(real_sector_defs) * 82
+            overview = radar.get_overview(c)
+            top = overview["topCrowdingSectors"]
+            assert len(top) == len(real_sector_defs)
+            ind_metal = next(x for x in top if x["sectorName"] == "工业金属")
+            assert ind_metal["historyDays"] == 82
+            assert ind_metal["percentile120d"] is not None
+            assert float(ind_metal["turnoverSharePct"]) > 0
+            assert ind_metal["volumeRatio5To20"] is not None
+            assert ind_metal["crowdingStage"] != "NEW_CONCEPT"
+
+        # 2. Full real local catalog from index_daily_bars + synonym table + zero hallucination
+        real_catalog = radar._get_real_local_sectors(m)
+        assert set(real_catalog.keys()) >= {s[1] for s in real_sector_defs}
+        assert radar.resolve_real_sectors(["氧化铝"], real_catalog) == [
+            "工业金属",
+            "有色金属",
+        ]
+        assert radar.resolve_real_sectors(["原油"], real_catalog) == ["油气开采及服务"]
+        assert radar.resolve_real_sectors(["量子无限永动机概念"], real_catalog) == []
+
+    # 3. 600219 checkup anchoring (both offline fallback AND on-demand THS constituent sync)
+    with db.db(True) as c:
+        cfg = radar.radar_settings_row(c)
+        radar.save_commodity_signals(
+            c,
+            [
+                radar.evaluate_commodity_signal(
+                    dict(
+                        trade_date=DAY,
+                        symbol=sym,
+                        latest_price="21000.00",
+                        change_1d_pct="3.2",
+                    ),
+                    cfg,
+                    {"工业金属"},
+                    {"南山铝业"},
+                )
+                for sym in ("ALI=F", "AL0", "AO0")
+            ],
+        )
+
+    # Offline (no THS API key): 600219 still anchors 工业金属 + crowding + aluminum signals + 5 items
+    monkeypatch.setattr(config, "secret", lambda k: "")
+    chk_offline = radar.get_stock_checkup("600219")
+    assert "工业金属" in chk_offline["sectors"]
+    assert chk_offline["sectorCrowding"] is not None
+    assert chk_offline["sectorCrowding"]["sectorName"] == "工业金属"
+    assert {x["symbol"] for x in chk_offline["upstreamCommodities"]} >= {
+        "ALI=F",
+        "AL0",
+        "AO0",
+    }
+    assert len(chk_offline["checkupItems"]) == 5
+
+    # On-demand THS a-share-index/constituents/ths-stock-list sync populates sector_constituents
+    monkeypatch.setattr(config, "secret", lambda k: "fake-ths-key")
+    const_calls: list[tuple[str, dict]] = []
+
+    class ConstResp:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {
+                "code": 0,
+                "data": {
+                    "item": [
+                        {"thscode": "600219.SH", "ticker": "600219", "name": "南山铝业"}
+                    ]
+                },
+            }
+
+    def mock_const_get(url, params=None, **kw):
+        const_calls.append((url, dict(params or {})))
+        return ConstResp()
+
+    chk_online = radar.get_stock_checkup("600219", http_get=mock_const_get)
+    assert "工业金属" in chk_online["sectors"]
+    assert any(
+        "a-share-index/constituents/ths-stock-list" in u
+        and p.get("thscode") == "881168.TI"
+        for u, p in const_calls
+    )
+    with db.market() as m:
+        sc = db.rows(m, "select * from sector_constituents where thscode='600219.SH'")
+    assert any(r["sector_name"] == "工业金属" for r in sc)
+
+    # 4. LLM call cap <= 12 per batch (with holding-related events prioritized first)
+    monkeypatch.setattr(config, "secret", lambda k: "")
+    with db.db(True) as c:
+        config.save(c, dict(llm_base_url="http://mock.llm", llm_model_name="qwen"))
+        db.insert(
+            c,
+            "watchlist_items",
+            dict(
+                code="600219",
+                thscode="600219.SH",
+                name="南山铝业",
+                board="MAIN",
+            ),
+        )
+
+    llm_prompts: list[str] = []
+
+    def fake_llm(s, prompt):
+        llm_prompts.append(prompt)
+        return json.dumps(
+            {
+                "zh_title": "产业催化分析",
+                "tier": "A",
+                "plain_essence": "供需改善",
+                "affected_sectors": ["工业金属"],
+                "benefit_chain": [
+                    {"segment": "上游", "logic": "受益", "sectors": ["工业金属"]}
+                ],
+                "pressure_chain": [],
+            },
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(config, "llm", fake_llm)
+    monkeypatch.setattr(radar_sources, "fetch_yahoo_bundle", lambda *a, **kw: {})
+    monkeypatch.setattr(radar_sources, "fetch_ths_futures", lambda *a, **kw: [])
+    monkeypatch.setattr(radar_sources, "fetch_sec_8k", lambda *a, **kw: [])
+    monkeypatch.setattr(radar_sources, "fetch_rss_sources", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        radar_sources, "fetch_akshare_calendars", lambda *a, **kw: (True, 0)
+    )
+    # Generate 18 distinct non-duplicate high-value news items (> 12 LLM cap)
+    distinct_topics = [
+        ("半导体设备国产替代扩产订单大增", "芯片产业链"),
+        ("储能锂电池碳酸锂供给缺口扩大", "新能源"),
+        ("国际油价大涨油气开采景气回升", "原油"),
+        ("人工智能算力数据中心招标启动", "算力"),
+        ("黄金避险需求推动贵金属走强", "金价"),
+        ("集运航运运价连续上调创新高", "航运"),
+        ("人形机器人减速器量产加速落地", "机器人"),
+        ("固态电池电解质技术突破扩产", "电池"),
+        ("光模块高速互联产品持续提价", "光通信"),
+        ("光伏组件海外扩产提价订单增长", "新能源"),
+        ("存储芯片合约价上涨周期开启", "存储"),
+        ("政策补贴细则出台利好装备龙头", "政策"),
+        ("汽车关税调整影响出口供应链", "关税"),
+        ("科技巨头并购重组拓展算力版图", "并购"),
+        ("消费电子龙头回购增持稳定预期", "回购"),
+        ("工业母机高端数控业绩超预期", "业绩"),
+    ]
+    fake_news = [
+        dict(
+            external_id=f"cap-other-{i}",
+            source_type="THS_FLASH",
+            source_name="同花顺快讯",
+            published_at=f"{DAY}T10:{i:02d}:00+08:00",
+            original_title=title,
+            original_snippet=snip,
+        )
+        for i, (title, snip) in enumerate(distinct_topics)
+    ] + [
+        dict(
+            external_id="cap-held-1",
+            source_type="THS_FLASH",
+            source_name="同花顺快讯",
+            published_at=f"{DAY}T09:00:00+08:00",
+            original_title="南山铝业 600219 氧化铝项目扩产进展",
+            original_snippet="铝土矿配套提升",
+        ),
+        dict(
+            external_id="cap-held-2",
+            source_type="THS_FLASH",
+            source_name="同花顺快讯",
+            published_at=f"{DAY}T09:01:00+08:00",
+            original_title="600219 南山铝业签署电解铝长期供货协议",
+            original_snippet="盈利能力增强",
+        ),
+    ]
+    monkeypatch.setattr(radar_sources, "fetch_ths_news", lambda *a, **kw: fake_news)
+
+    batch_res = radar.run_radar_batch(mode="POSTMARKET", use_external=True)
+    assert len(llm_prompts) == 12
+    assert batch_res["llmCallsCount"] == 12
+    assert batch_res["eventsCreatedCount"] == 18
+    # Holding-related items MUST be prioritized into the very first LLM calls
+    assert "南山铝业" in llm_prompts[0] and "南山铝业" in llm_prompts[1]

@@ -35,10 +35,28 @@ SEC_FEED_URL = (
     "?action=getcurrent&type=8-K&company=&dateb=&owner=include&start=0&count=40&output=atom"
 )
 YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+BROWSER_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+)
+BROWSER_HEADERS = {
+    "User-Agent": BROWSER_USER_AGENT,
+}
 YAHOO_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) GuanLanRadar/2.0",
+    "User-Agent": BROWSER_USER_AGENT,
     "Accept": "application/json",
 }
+RSS_MAX_BYTES = 5 * 1024 * 1024
+RSS_HEADERS = {
+    "User-Agent": BROWSER_USER_AGENT,
+    "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*",
+}
+EASTMONEY_DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+THS_FLASH_TAG_IDS = (
+    (21103, "A股"),
+    (33775, "期货"),
+    (21111, "异动"),
+    (21107, "美股"),
+)
 
 # Explicit blacklist of THS internal/client-only paths (STRICTLY FORBIDDEN)
 THS_FORBIDDEN_EXACT = frozenset(
@@ -78,8 +96,12 @@ THS_PUBLIC_WHITELIST = frozenset(
         # A-share institution & sector public domain
         "a-share/special-data/dragon-tiger-stock-institution",
         "a-share-index/catalog/ths-index-list",
+        "a-share-index/constituents",
         "a-share-index/constituents/latest",
+        "a-share-index/constituents/ths-stock-list",
         "a-share-index/prices/daily",
+        "a-share-index/prices/historical",
+        "a-share-index/prices/historical-batch",
         "a-share-index/prices/snapshot",
         "a-share/financials/income-statements-batch",
         "a-share/valuations/snapshot",
@@ -119,7 +141,7 @@ YAHOO_MACRO_SYMBOLS = (
     "DX-Y.NYB",
     "^TNX",
     "^HXC",
-    "^HSTECH",
+    "HSTECH.HK",
     "^SOX",
 )
 
@@ -259,6 +281,7 @@ def ths_public_get(
     sleep_fn=time.sleep,
     http_get=None,
     timeout: float = 15.0,
+    record_health: bool = True,
 ):
     """Call a THS public endpoint with path guard, 4001/5xxx exponential retry, and 2004 immediate abort."""
     safe_path = assert_public_ths_path(path)
@@ -268,6 +291,18 @@ def ths_public_get(
     getter = http_get or httpx.get
     last_reason = "同花顺公开接口暂不可用"
     start = time.monotonic()
+
+    def _record(
+        status: str,
+        message: str,
+        *,
+        latency_ms: int | None = None,
+        ok: bool | None = None,
+    ):
+        if record_health:
+            record_source_health(
+                "THS_FUTURES", status, message, latency_ms=latency_ms, ok=ok
+            )
 
     for attempt in range(len(THS_RETRY_DELAYS) + 1):
         if attempt > 0:
@@ -294,30 +329,24 @@ def ths_public_get(
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code if exc.response is not None else "unknown"
             msg = sanitize(f"同花顺HTTP错误({code})", extra_secrets=[key])
-            record_source_health("THS_FUTURES", "DEGRADED", msg, ok=False)
+            _record("DEGRADED", msg, ok=False)
             raise ValueError(msg) from None
         except Exception as exc:
             msg = sanitize(
                 f"同花顺响应解析失败({type(exc).__name__})", extra_secrets=[key]
             )
-            record_source_health("THS_FUTURES", "DEGRADED", msg, ok=False)
+            _record("DEGRADED", msg, ok=False)
             raise ValueError(msg) from None
 
         biz_code = payload.get("code")
         if biz_code == 0:
             latency_ms = int((time.monotonic() - start) * 1000)
-            record_source_health(
-                "THS_FUTURES",
-                "UP",
-                "同花顺公开接口连通正常",
-                latency_ms=latency_ms,
-                ok=True,
-            )
+            _record("UP", "同花顺公开接口连通正常", latency_ms=latency_ms, ok=True)
             return payload.get("data")
         biz_msg = sanitize(payload.get("message", ""), extra_secrets=[key])
         if biz_code == 2004:
             msg = f"同花顺配额或权限不足(code=2004): {biz_msg or '已中止本轮采集'}"
-            record_source_health("THS_FUTURES", "DEGRADED", msg, ok=False)
+            _record("DEGRADED", msg, ok=False)
             raise ThsQuotaError(msg)
         last_reason = f"同花顺接口错误(code={biz_code}): {biz_msg}"
         if biz_code == 4001 or (isinstance(biz_code, int) and 5000 <= biz_code < 6000):
@@ -326,7 +355,7 @@ def ths_public_get(
         break
 
     msg = sanitize(last_reason, extra_secrets=[key])
-    record_source_health("THS_FUTURES", "DEGRADED", msg, ok=False)
+    _record("DEGRADED", msg, ok=False)
     raise ValueError(msg)
 
 
@@ -392,16 +421,23 @@ def fetch_ths_futures(
     contract_items = _extract_list(contracts_data)
     core_map = {code: (name, unit) for code, name, unit in CORE_THS_FUTURES}
     matched_contracts = []
+    matched_prefixes: set[str] = set()
     for item in contract_items:
-        vcode = str(item.get("variety_code") or item.get("code") or "").upper()
+        vcode = str(
+            item.get("variety_code") or item.get("ticker") or item.get("code") or ""
+        ).upper()
         thscode = str(item.get("thscode") or "").upper()
         for prefix in core_map:
+            if prefix in matched_prefixes:
+                continue
             base = prefix.rstrip("0")
             if (
                 vcode in (prefix, base)
                 or thscode.startswith(prefix)
+                or thscode.startswith(base + ".")
                 or thscode.startswith(base + "L")
             ):
+                matched_prefixes.add(prefix)
                 matched_contracts.append(
                     (
                         thscode or f"{prefix}.SHF",
@@ -415,18 +451,21 @@ def fetch_ths_futures(
     if not matched_contracts:
         return []
 
-    basis_map = {}
+    basis_map: dict[str, dict] = {}
+    basis_by_ticker: dict[str, dict] = {}
     try:
         basis_data = ths_public_get(
             "futures/basis/main-continuous-latest",
-            {"thscodes": ",".join(c[0] for c in matched_contracts)},
             sleep_fn=sleep_fn,
             http_get=http_get,
         )
         for item in _extract_list(basis_data):
             th = str(item.get("thscode") or "").upper()
+            tk = str(item.get("ticker") or item.get("variety_code") or "").upper()
             if th:
                 basis_map[th] = item
+            if tk:
+                basis_by_ticker[tk] = item
     except ThsQuotaError:
         raise
     except Exception as exc:
@@ -440,7 +479,7 @@ def fetch_ths_futures(
         try:
             daily_data = ths_public_get(
                 "futures/prices/daily",
-                {"thscode": thscode, "start_date": start_day, "end_date": day},
+                {"thscode": thscode},
                 sleep_fn=sleep_fn,
                 http_get=http_get,
             )
@@ -458,7 +497,7 @@ def fetch_ths_futures(
             rec_data = ths_public_get(
                 "futures/warehouse-receipts/historical",
                 {
-                    "variety_code": vcode.rstrip("0"),
+                    "thscode": thscode,
                     "start_date": start_day,
                     "end_date": day,
                 },
@@ -469,9 +508,14 @@ def fetch_ths_futures(
                 d_str = _to_date_str(
                     r.get("date") or r.get("trade_date") or r.get("date_ms")
                 )
-                qty = _to_float(
-                    r.get("warehouse_receipt") or r.get("receipt") or r.get("total")
-                )
+                raw_qty = r.get("amount")
+                if raw_qty is None:
+                    raw_qty = r.get("warehouse_receipt")
+                if raw_qty is None:
+                    raw_qty = r.get("receipt")
+                if raw_qty is None:
+                    raw_qty = r.get("total")
+                qty = _to_float(raw_qty)
                 if d_str and qty is not None:
                     receipt_map[d_str] = qty
         except ThsQuotaError:
@@ -482,27 +526,60 @@ def fetch_ths_futures(
             )
 
         parsed_bars = []
-        basis_item = basis_map.get(thscode, {})
-        latest_basis = _to_float(
-            basis_item.get("basis") or basis_item.get("basis_value")
+        basis_item = basis_map.get(thscode) or basis_by_ticker.get(
+            vcode.rstrip("0"), {}
         )
-        prev_basis = _to_float(
-            basis_item.get("prev_5d_basis") or basis_item.get("basis_5d_ago")
-        )
+        raw_basis = basis_item.get("close_basis")
+        if raw_basis is None:
+            raw_basis = basis_item.get("settle_basis")
+        if raw_basis is None:
+            raw_basis = basis_item.get("basis")
+        if raw_basis is None:
+            raw_basis = basis_item.get("basis_value")
+        latest_basis = _to_float(raw_basis)
+
+        raw_prev_basis = basis_item.get("average_close_basis")
+        if raw_prev_basis is None:
+            raw_prev_basis = basis_item.get("average_settle_basis")
+        if raw_prev_basis is None:
+            raw_prev_basis = basis_item.get("prev_5d_basis")
+        if raw_prev_basis is None:
+            raw_prev_basis = basis_item.get("basis_5d_ago")
+        prev_basis = _to_float(raw_prev_basis)
 
         for b in bars:
             d_str = _to_date_str(
-                b.get("date") or b.get("trade_date") or b.get("date_ms")
+                b.get("timestamp")
+                or b.get("date")
+                or b.get("trade_date")
+                or b.get("date_ms")
             )
-            close = _to_float(b.get("close") or b.get("close_price"))
+            close = _to_float(
+                b.get("close_price")
+                if b.get("close_price") is not None
+                else b.get("close")
+            )
             if not d_str or close is None or close <= 0:
                 continue
+            open_p = _to_float(
+                b.get("open_price")
+                if b.get("open_price") is not None
+                else b.get("open")
+            )
+            high_p = _to_float(
+                b.get("high_price")
+                if b.get("high_price") is not None
+                else b.get("high")
+            )
+            low_p = _to_float(
+                b.get("low_price") if b.get("low_price") is not None else b.get("low")
+            )
             parsed_bars.append(
                 dict(
                     trade_date=d_str,
-                    open=_to_float(b.get("open") or b.get("open_price")) or close,
-                    high=_to_float(b.get("high") or b.get("high_price")) or close,
-                    low=_to_float(b.get("low") or b.get("low_price")) or close,
+                    open=open_p or close,
+                    high=high_p or close,
+                    low=low_p or close,
                     close=close,
                     volume=_to_float(b.get("volume")) or 0.0,
                     open_interest=_to_float(b.get("open_interest")) or 0.0,
@@ -594,30 +671,75 @@ def fetch_ths_futures(
     return results
 
 
+def _normalize_ths_pub_time(raw) -> str:
+    if raw is None or raw == "":
+        return stamp()
+    if isinstance(raw, (int, float)):
+        ts = float(raw)
+        if ts > 1e12:
+            ts /= 1000.0
+        try:
+            return datetime.fromtimestamp(ts, TZ).isoformat(timespec="seconds")
+        except (ValueError, OSError, OverflowError):
+            return stamp()
+    s = str(raw).strip()
+    if not s:
+        return stamp()
+    if s.isdigit():
+        return _normalize_ths_pub_time(int(s))
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=TZ)
+        return dt.astimezone(TZ).isoformat(timespec="seconds")
+    except ValueError:
+        return stamp()
+
+
 def fetch_ths_news(
     mode: str = "FULL",
     *,
+    topic_limit: int = 10,
+    trade_date: str | None = None,
     sleep_fn=time.sleep,
     http_get=None,
 ) -> list[dict]:
-    """Fetch public THS flash/topic/anomaly news items."""
+    """Fetch public THS flash/topic/anomaly news items strictly aligned with Financial-API docs."""
     if not config.secret("ths_api_key"):
         return []
-    endpoints = (
-        [("news/flash/refresh", "THS_FLASH", "同花顺实时快讯", {"limit": 50})]
-        if mode == "INTRADAY"
-        else [
-            ("news/flash/list", "THS_FLASH", "同花顺快讯", {"limit": 50}),
-            ("news/topic/hot-list", "THS_TOPIC", "同花顺热门专题", {"limit": 20}),
-            (
-                "news/anomaly/analysis",
-                "THS_ANOMALY",
-                "同花顺异动解读",
-                {"start_date": today(), "end_date": today()},
-            ),
-        ]
-    )
-    items_out = []
+    end_day = trade_date or today()
+    begin_day = (date.fromisoformat(end_day) - timedelta(days=2)).isoformat()
+    safe_topic_limit = min(max(int(topic_limit), 1), 10)
+
+    endpoints: list[tuple[str, str, str, dict]] = [
+        (
+            "news/flash/list",
+            "THS_FLASH",
+            f"同花顺快讯({tag_label})",
+            {"tag_id": tag_id, "seq": "0"},
+        )
+        for tag_id, tag_label in THS_FLASH_TAG_IDS
+    ]
+    if mode != "INTRADAY":
+        endpoints.extend(
+            [
+                (
+                    "news/topic/hot-list",
+                    "THS_TOPIC",
+                    "同花顺热门专题",
+                    {"limit": safe_topic_limit},
+                ),
+                (
+                    "news/anomaly/analysis",
+                    "THS_ANOMALY",
+                    "同花顺异动解读",
+                    {"begin_date": begin_day, "end_date": end_day},
+                ),
+            ]
+        )
+
+    items_out: list[dict] = []
+    seen_ext_ids: set[str] = set()
     for path, src_type, src_name, params in endpoints:
         try:
             data = ths_public_get(path, params, sleep_fn=sleep_fn, http_get=http_get)
@@ -627,35 +749,121 @@ def fetch_ths_news(
             _LOG.warning("[radar:ths_news] 拉取 %s 降级: %s", path, sanitize(str(exc)))
             continue
         for raw in _extract_list(data):
-            title = str(raw.get("title") or raw.get("topic_name") or "").strip()
-            snippet = str(
-                raw.get("summary") or raw.get("content") or raw.get("digest") or title
-            ).strip()
+            if src_type == "THS_ANOMALY":
+                kw_list = [
+                    str(k).strip()
+                    for k in (raw.get("key_word_list") or [])
+                    if str(k).strip()
+                ]
+                tag_name = str(raw.get("tag_name") or "").strip()
+                content = str(
+                    raw.get("analysis_content")
+                    or raw.get("summary")
+                    or raw.get("content")
+                    or ""
+                ).strip()
+                title = str(raw.get("title") or "").strip()
+                if not title:
+                    if kw_list:
+                        prefix = f"【{tag_name}】" if tag_name else ""
+                        title = f"{prefix}{' / '.join(kw_list[:3])}"
+                    elif content:
+                        title = content[:60]
+                snippet = content or title
+                pub = _normalize_ths_pub_time(
+                    raw.get("first_publish_time")
+                    or raw.get("create_time")
+                    or raw.get("last_anomaly_time")
+                    or raw.get("published_at")
+                )
+                raw_id = raw.get("analysis_id") or raw.get("id")
+                src_url = raw.get("link_url") or raw.get("url") or raw.get("link")
+            elif src_type == "THS_TOPIC":
+                title = str(raw.get("title") or raw.get("topic_name") or "").strip()
+                chain = str(raw.get("propagation_chain") or "").strip()
+                snippet = str(
+                    raw.get("summary") or raw.get("content") or chain or title
+                ).strip()
+                pub = _normalize_ths_pub_time(
+                    raw.get("source_updated_at")
+                    or raw.get("source_created_at")
+                    or raw.get("published_at")
+                )
+                raw_id = raw.get("id")
+                src_url = raw.get("url") or raw.get("link")
+            else:
+                title = str(raw.get("title") or "").strip()
+                snippet = str(
+                    raw.get("summary")
+                    or raw.get("content")
+                    or raw.get("digest")
+                    or title
+                ).strip()
+                pub = _normalize_ths_pub_time(
+                    raw.get("create_time_ms")
+                    or raw.get("update_time_ms")
+                    or raw.get("published_at")
+                    or raw.get("publish_time")
+                )
+                raw_id = raw.get("id") or raw.get("seq")
+                src_url = raw.get("encoded_url") or raw.get("url") or raw.get("link")
+
             if not title:
                 continue
-            pub = str(
-                raw.get("published_at")
-                or raw.get("publish_time")
-                or raw.get("date")
-                or stamp()
-            )
             ext_id = str(
-                raw.get("id")
-                or raw.get("seq")
+                raw_id
                 or hashlib.sha256(f"{src_type}:{title}:{pub}".encode()).hexdigest()[:24]
             )
+            full_ext_id = f"{src_type}:{ext_id}"
+            if full_ext_id in seen_ext_ids:
+                continue
+            seen_ext_ids.add(full_ext_id)
             items_out.append(
                 dict(
-                    external_id=f"{src_type}:{ext_id}",
+                    external_id=full_ext_id,
                     source_type=src_type,
                     source_name=src_name,
                     published_at=pub,
                     original_title=title,
                     original_snippet=snippet[:1200],
-                    source_url=raw.get("url") or raw.get("link") or None,
+                    source_url=src_url or None,
                 )
             )
     return items_out
+
+
+def fetch_ths_index_constituents(
+    index_code: str,
+    *,
+    sleep_fn=time.sleep,
+    http_get=None,
+    timeout: float = 8.0,
+    record_health: bool = False,
+) -> list[dict]:
+    """Fetch current constituent stocks for a single THS sector/concept index."""
+    if not index_code or (not config.secret("ths_api_key") and http_get is None):
+        return []
+    data = ths_public_get(
+        "a-share-index/constituents/ths-stock-list",
+        {"thscode": index_code.strip().upper()},
+        sleep_fn=sleep_fn,
+        http_get=http_get,
+        timeout=timeout,
+        record_health=record_health,
+    )
+    out = []
+    for item in _extract_list(data):
+        th = str(item.get("thscode") or "").strip().upper()
+        ticker = str(item.get("ticker") or (th[:6] if th else "")).strip()
+        if th:
+            out.append(
+                dict(
+                    thscode=th,
+                    code=ticker,
+                    name=str(item.get("name") or "").strip(),
+                )
+            )
+    return out
 
 
 def fetch_ths_institution_net_buy(
@@ -973,20 +1181,27 @@ def _strip_ns(tag: str) -> str:
 
 def _child_text(elem: ET.Element, *names: str) -> str:
     for child in elem:
-        if _strip_ns(child.tag) in names and child.text:
-            return child.text.strip()
+        if _strip_ns(child.tag) in names:
+            txt = (child.text or "".join(child.itertext())).strip()
+            if txt:
+                return txt
     return ""
 
 
 def _child_link(elem: ET.Element) -> str | None:
+    fallback = None
     for child in elem:
         if _strip_ns(child.tag) == "link":
-            href = child.attrib.get("href")
+            href = (child.attrib.get("href") or "").strip()
+            rel = (child.attrib.get("rel") or "").strip().lower()
             if href:
-                return href.strip()
+                if not rel or rel == "alternate":
+                    return href
+                if fallback is None:
+                    fallback = href
             if child.text and child.text.strip():
                 return child.text.strip()
-    return None
+    return fallback
 
 
 def _normalize_pub_time(raw: str) -> str:
@@ -1010,15 +1225,23 @@ def _normalize_pub_time(raw: str) -> str:
 
 
 def parse_rss_or_atom(
-    xml_text: str,
+    xml_input: str | bytes,
     *,
     source_name: str,
     source_type: str = "GLOBAL_RSS",
 ) -> list[dict]:
-    """Parse RSS 2.0 (<item>) or Atom (<entry>) XML using stdlib ElementTree."""
-    if not xml_text or not xml_text.strip():
+    """Parse RSS 2.0, RSS 1.0 (RDF), or Atom XML using stdlib ElementTree (BOM & namespace safe)."""
+    if isinstance(xml_input, (bytes, bytearray)):
+        raw_bytes = bytes(xml_input)
+        if raw_bytes.startswith(b"\xef\xbb\xbf"):
+            raw_bytes = raw_bytes[3:]
+        xml_text = raw_bytes.decode("utf-8", errors="replace")
+    else:
+        xml_text = str(xml_input or "")
+    xml_text = xml_text.lstrip("\ufeff").strip()
+    if not xml_text:
         raise ValueError("空 XML 内容")
-    root = ET.fromstring(xml_text.strip())
+    root = ET.fromstring(xml_text)
     root_tag = _strip_ns(root.tag).lower()
     items_out = []
 
@@ -1034,7 +1257,7 @@ def parse_rss_or_atom(
         snippet = re.sub(
             r"<[^>]+>",
             " ",
-            _child_text(node, "description", "summary", "content"),
+            _child_text(node, "description", "summary", "content", "encoded"),
         )
         snippet = re.sub(r"\s+", " ", snippet).strip() or title
         link = _child_link(node)
@@ -1058,17 +1281,81 @@ def parse_rss_or_atom(
     return items_out
 
 
+def _fetch_rss_bytes(
+    url: str,
+    *,
+    http_get=None,
+    timeout: float = 12.0,
+    max_bytes: int = RSS_MAX_BYTES,
+) -> bytes:
+    """Fetch RSS/Atom payload with standard browser headers, redirect following, and hard 5MB cap."""
+    if http_get is not None:
+        resp = http_get(
+            url,
+            headers=RSS_HEADERS,
+            follow_redirects=True,
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        resp_headers = getattr(resp, "headers", None) or {}
+        cl_raw = resp_headers.get("content-length") or resp_headers.get(
+            "Content-Length"
+        )
+        if cl_raw is not None:
+            try:
+                if int(cl_raw) > max_bytes:
+                    raise ValueError(
+                        f"RSS 响应体超过 {max_bytes // (1024 * 1024)}MB 上限"
+                    )
+            except (TypeError, ValueError) as exc:
+                if "上限" in str(exc):
+                    raise
+        raw_content = getattr(resp, "content", None)
+        if isinstance(raw_content, (bytes, bytearray)):
+            data = bytes(raw_content)
+        else:
+            data = (getattr(resp, "text", "") or "").encode("utf-8")
+        if len(data) > max_bytes:
+            raise ValueError(f"RSS 响应体超过 {max_bytes // (1024 * 1024)}MB 上限")
+        return data
+
+    with (
+        httpx.Client(
+            headers=RSS_HEADERS,
+            follow_redirects=True,
+            timeout=timeout,
+        ) as client,
+        client.stream("GET", url) as resp,
+    ):
+        resp.raise_for_status()
+        cl_raw = resp.headers.get("content-length")
+        if cl_raw is not None:
+            try:
+                if int(cl_raw) > max_bytes:
+                    raise ValueError(
+                        f"RSS 响应体超过 {max_bytes // (1024 * 1024)}MB 上限"
+                    )
+            except ValueError as exc:
+                if "上限" in str(exc):
+                    raise
+        buf = bytearray()
+        for chunk in resp.iter_bytes(chunk_size=65536):
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                raise ValueError(f"RSS 响应体超过 {max_bytes // (1024 * 1024)}MB 上限")
+        return bytes(buf)
+
+
 def fetch_rss_sources(
     rss_enabled: bool = True,
     *,
     http_get=None,
-    timeout: float = 10.0,
+    timeout: float = 12.0,
 ) -> list[dict]:
-    """Fetch all enabled RSS sources with per-source error isolation & failure counters."""
+    """Fetch all enabled RSS sources with per-source error isolation, 5MB cap & failure counters."""
     if not rss_enabled:
         record_source_health("RSS", "PAUSED", "全球 RSS 采集已关闭")
         return []
-    getter = http_get or httpx.get
     with db() as c:
         sources = rows(
             c, "select * from radar_rss_sources where enabled=1 order by id asc"
@@ -1085,13 +1372,12 @@ def fetch_rss_sources(
 
     for src in sources:
         try:
-            resp = getter(
+            raw_bytes = _fetch_rss_bytes(
                 src["url"],
-                headers={"User-Agent": "GuanLanRadar/2.0 RSS Reader"},
+                http_get=http_get,
                 timeout=timeout,
             )
-            resp.raise_for_status()
-            parsed = parse_rss_or_atom(resp.text, source_name=src["name"])
+            parsed = parse_rss_or_atom(raw_bytes, source_name=src["name"])
             all_items.extend(parsed)
             ok_count += 1
             with db(True) as c:
@@ -1157,7 +1443,7 @@ def fetch_rss_sources(
 
 
 # =============================================================================
-# Domestic Free Calendar & Spot Supplement (AKShare lazy import + 3-day cache)
+# Domestic Free Calendar Supplement (Zero-Dependency Eastmoney Public API + 3d Cache)
 # =============================================================================
 
 
@@ -1173,39 +1459,204 @@ def _is_cache_fresh(fetched_at: str | None, max_days: int = 3) -> bool:
         return False
 
 
+def _parse_eastmoney_datacenter(payload: dict) -> list[dict]:
+    """Parse Eastmoney datacenter-web JSON envelope, treating code=9201 as normal empty result."""
+    if not isinstance(payload, dict):
+        raise ValueError("东财数据中心返回非法响应格式")
+    code = payload.get("code")
+    if code == 9201:
+        return []
+    if payload.get("success") is True or code == 0:
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            return []
+        data = result.get("data")
+        return (
+            [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+        )
+    msg = sanitize(payload.get("message") or f"code={code}")
+    raise ValueError(f"东财数据中心返回异常({code}): {msg}")
+
+
+def _normalize_unlock_ratio_pct(free_ratio, total_ratio=None) -> str | None:
+    """Normalize Eastmoney FREE_RATIO/TOTAL_RATIO (decimal ratio <=1.0 or percentage) to 0..100 pct string."""
+    val = _to_float(free_ratio)
+    if val is None:
+        val = _to_float(total_ratio)
+    if val is None or val < 0:
+        return None
+    if 0.0 < val <= 1.0:
+        val *= 100.0
+    return money(val)
+
+
+def _trading_days_between(start_day: str, end_day: str) -> int | None:
+    """Count open trading days strictly after start_day up to end_day."""
+    try:
+        d0 = date.fromisoformat(start_day)
+        d1 = date.fromisoformat(end_day)
+    except ValueError:
+        return None
+    if d1 < d0:
+        return None
+    if d1 == d0:
+        return 0
+    try:
+        with market() as m:
+            max_cal = m.execute(
+                "select max(trade_date) from trading_calendar"
+            ).fetchone()
+            if max_cal and max_cal[0] and str(max_cal[0]) >= end_day:
+                cnt = m.execute(
+                    "select count(*) from trading_calendar where is_open and trade_date>? and trade_date<=?",
+                    [start_day, end_day],
+                ).fetchone()
+                if cnt is not None:
+                    return int(cnt[0])
+    except Exception:
+        pass
+    # Fallback weekday count
+    days = 0
+    cur = d0 + timedelta(days=1)
+    while cur <= d1:
+        if cur.weekday() < 5:
+            days += 1
+        cur += timedelta(days=1)
+    return days
+
+
+def _fetch_eastmoney_calendars(
+    codes: list[str] | None = None,
+    *,
+    http_get=None,
+    timeout: float = 10.0,
+) -> list[dict]:
+    """Fetch 30d unlock (RPT_LIFT_STAGE) and earnings appointment (RPT_PUBLIC_BS_APPOIN) via httpx."""
+    getter = http_get or httpx.get
+    day_str = today()
+    end_35d = (date.fromisoformat(day_str) + timedelta(days=35)).isoformat()
+    end_60d = (date.fromisoformat(day_str) + timedelta(days=60)).isoformat()
+    clean_codes = [
+        str(c).zfill(6) for c in (codes or []) if re.fullmatch(r"[0-9]{1,6}", str(c))
+    ]
+    code_set = set(clean_codes)
+
+    # 1. Restricted share unlock calendar (35-day window)
+    unlock_params = {
+        "reportName": "RPT_LIFT_STAGE",
+        "columns": "SECURITY_CODE,SECURITY_NAME_ABBR,FREE_DATE,FREE_SHARES,FREE_RATIO,TOTAL_RATIO",
+        "pageNumber": 1,
+        "pageSize": 500,
+        "sortColumns": "FREE_DATE",
+        "sortTypes": 1,
+        "filter": f"(FREE_DATE>='{day_str}')(FREE_DATE<='{end_35d}')",
+    }
+    resp_unlock = getter(
+        EASTMONEY_DATACENTER_URL,
+        params=unlock_params,
+        headers=BROWSER_HEADERS,
+        timeout=timeout,
+    )
+    resp_unlock.raise_for_status()
+    unlock_rows = _parse_eastmoney_datacenter(resp_unlock.json())
+
+    # 2. Scheduled periodic earnings disclosure calendar
+    if clean_codes and len(clean_codes) <= 50:
+        code_csv = ",".join(f'"{c}"' for c in clean_codes)
+        earn_filter = (
+            f"(SECURITY_CODE in ({code_csv}))(FIRST_APPOINT_DATE>='{day_str}')"
+        )
+    else:
+        earn_filter = (
+            f"(FIRST_APPOINT_DATE>='{day_str}')(FIRST_APPOINT_DATE<='{end_60d}')"
+        )
+    earn_params = {
+        "reportName": "RPT_PUBLIC_BS_APPOIN",
+        "columns": "SECURITY_CODE,SECURITY_NAME_ABBR,REPORT_DATE,FIRST_APPOINT_DATE,ACTUAL_PUBLISH_DATE",
+        "pageNumber": 1,
+        "pageSize": 500,
+        "sortColumns": "FIRST_APPOINT_DATE",
+        "sortTypes": 1,
+        "filter": earn_filter,
+    }
+    resp_earn = getter(
+        EASTMONEY_DATACENTER_URL,
+        params=earn_params,
+        headers=BROWSER_HEADERS,
+        timeout=timeout,
+    )
+    resp_earn.raise_for_status()
+    earn_rows = _parse_eastmoney_datacenter(resp_earn.json())
+
+    merged_by_code: dict[str, dict] = {}
+    # Seed target codes with clean no-event defaults so empty 9201 still marks calendar_source_ok=1
+    for c_code in clean_codes:
+        merged_by_code[c_code] = dict(
+            code=c_code,
+            unlock_date=None,
+            unlock_ratio_pct=None,
+            next_earnings_date=None,
+            earnings_trading_days_left=None,
+        )
+
+    for row in unlock_rows:
+        code = str(row.get("SECURITY_CODE") or "").strip().zfill(6)
+        if not re.fullmatch(r"[0-9]{6}", code):
+            continue
+        if code_set and code not in code_set:
+            continue
+        free_date = _to_date_str(row.get("FREE_DATE"))
+        ratio_pct = _normalize_unlock_ratio_pct(
+            row.get("FREE_RATIO"), row.get("TOTAL_RATIO")
+        )
+        cur = merged_by_code.setdefault(code, dict(code=code))
+        prev_date = cur.get("unlock_date")
+        if free_date and (prev_date is None or free_date < prev_date):
+            cur["unlock_date"] = free_date
+            cur["unlock_ratio_pct"] = ratio_pct
+        elif free_date and prev_date == free_date and ratio_pct is not None:
+            prev_r = _to_float(cur.get("unlock_ratio_pct")) or 0.0
+            if float(ratio_pct) > prev_r:
+                cur["unlock_ratio_pct"] = ratio_pct
+
+    for row in earn_rows:
+        code = str(row.get("SECURITY_CODE") or "").strip().zfill(6)
+        if not re.fullmatch(r"[0-9]{6}", code):
+            continue
+        if code_set and code not in code_set:
+            continue
+        if row.get("ACTUAL_PUBLISH_DATE"):
+            continue
+        appoint_date = _to_date_str(row.get("FIRST_APPOINT_DATE"))
+        if not appoint_date or appoint_date < day_str:
+            continue
+        cur = merged_by_code.setdefault(code, dict(code=code))
+        prev_earn = cur.get("next_earnings_date")
+        if prev_earn is None or appoint_date < prev_earn:
+            cur["next_earnings_date"] = appoint_date
+            cur["earnings_trading_days_left"] = _trading_days_between(
+                day_str, appoint_date
+            )
+
+    return list(merged_by_code.values())
+
+
 def fetch_akshare_calendars(
     codes: list[str] | None = None,
     *,
     ak_fetcher=None,
+    http_get=None,
+    timeout: float = 10.0,
 ) -> tuple[bool, int]:
-    """Fetch 30-day unlock & earnings calendar via lazy AKShare import with 3-day local cache fallback."""
+    """Fetch 30-day unlock & earnings calendar via zero-dependency Eastmoney HTTP API + 3d cache."""
     start = time.monotonic()
     try:
         if ak_fetcher is not None:
             records = ak_fetcher(codes)
         else:
-            import akshare as ak  # lazy import only when called
-
-            records = []
-            try:
-                df = ak.stock_restricted_release_summary_em()
-                if df is not None and not df.empty:
-                    for _, row in df.iterrows():
-                        code = str(row.get("股票代码", "")).zfill(6)
-                        if codes and code not in codes:
-                            continue
-                        records.append(
-                            dict(
-                                code=code,
-                                unlock_date=str(row.get("解禁时间", ""))[:10] or None,
-                                unlock_ratio_pct=str(
-                                    row.get("占解禁前流通市值比例", "")
-                                )
-                                or None,
-                            )
-                        )
-            except Exception:
-                pass
+            records = _fetch_eastmoney_calendars(
+                codes, http_get=http_get, timeout=timeout
+            )
         updated = 0
         ts = stamp()
         with db(True) as c:
@@ -1226,17 +1677,18 @@ def fetch_akshare_calendars(
                 merged = {
                     "code": code,
                     "thscode": thscode,
-                    "unlock_date": rec.get("unlock_date", existing.get("unlock_date")),
-                    "unlock_ratio_pct": rec.get(
-                        "unlock_ratio_pct", existing.get("unlock_ratio_pct")
-                    ),
-                    "next_earnings_date": rec.get(
-                        "next_earnings_date", existing.get("next_earnings_date")
-                    ),
-                    "earnings_trading_days_left": rec.get(
-                        "earnings_trading_days_left",
-                        existing.get("earnings_trading_days_left"),
-                    ),
+                    "unlock_date": rec["unlock_date"]
+                    if "unlock_date" in rec
+                    else existing.get("unlock_date"),
+                    "unlock_ratio_pct": rec["unlock_ratio_pct"]
+                    if "unlock_ratio_pct" in rec
+                    else existing.get("unlock_ratio_pct"),
+                    "next_earnings_date": rec["next_earnings_date"]
+                    if "next_earnings_date" in rec
+                    else existing.get("next_earnings_date"),
+                    "earnings_trading_days_left": rec["earnings_trading_days_left"]
+                    if "earnings_trading_days_left" in rec
+                    else existing.get("earnings_trading_days_left"),
                     "has_positive_preannounce_30d": int(
                         rec.get(
                             "has_positive_preannounce_30d",
@@ -1284,7 +1736,7 @@ def fetch_akshare_calendars(
         record_source_health(
             "AKSHARE",
             "UP",
-            f"AKShare 公开日历正常，刷新 {updated} 条缓存",
+            f"东方财富公开日历正常，刷新 {updated} 条缓存",
             latency_ms=latency_ms,
             ok=True,
         )
@@ -1294,7 +1746,7 @@ def fetch_akshare_calendars(
         record_source_health(
             "AKSHARE",
             "DEGRADED",
-            f"AKShare 公开日历暂不可用({type(exc).__name__})，优先回退3日本地缓存",
+            f"东方财富公开日历暂不可用({type(exc).__name__})，优先回退3日本地缓存",
             latency_ms=latency_ms,
             ok=False,
         )
@@ -1381,7 +1833,6 @@ def test_source_connectivity(
         )
 
     if source_key == "RSS":
-        getter = http_get or httpx.get
         with db() as c:
             if rss_id is not None:
                 target = one(c, "select * from radar_rss_sources where id=?", rss_id)
@@ -1404,13 +1855,8 @@ def test_source_connectivity(
             )
         t = targets[0]
         try:
-            resp = getter(
-                t["url"],
-                headers={"User-Agent": "GuanLanRadar/2.0 RSS Reader"},
-                timeout=10.0,
-            )
-            resp.raise_for_status()
-            parsed = parse_rss_or_atom(resp.text, source_name=t["name"])
+            raw_bytes = _fetch_rss_bytes(t["url"], http_get=http_get, timeout=12.0)
+            parsed = parse_rss_or_atom(raw_bytes, source_name=t["name"])
             latency = int((time.monotonic() - start) * 1000)
             with db(True) as c:
                 update(
@@ -1495,19 +1941,19 @@ def test_source_connectivity(
             )
 
     if source_key == "AKSHARE":
-        ok, count = fetch_akshare_calendars([])
+        ok, count = fetch_akshare_calendars([], http_get=http_get)
         latency = int((time.monotonic() - start) * 1000)
         if ok:
             return dict(
                 ok=True,
                 latencyMs=latency,
-                message=f"连通正常！AKShare 公开日历响应耗时 {latency / 1000:.2f} 秒",
+                message=f"连通正常！东方财富公开日历响应耗时 {latency / 1000:.2f} 秒",
                 sampleCount=count,
             )
         return dict(
             ok=False,
             latencyMs=latency,
-            message="连接异常：AKShare 暂未安装或网络不可达，将自动使用3日本地缓存兜底（不影响 V1.0 核心选股与实盘盯盘）",
+            message="连接异常：东方财富公开日历暂不可达，将自动使用3日本地缓存兜底（不影响 V1.0 核心选股与实盘盯盘）",
             sampleCount=0,
         )
 
