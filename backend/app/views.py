@@ -1,7 +1,7 @@
 import json
 from datetime import timedelta
 
-from . import backtest, funnel, ledger, news, sentinel
+from . import backtest, funnel, ledger, news, radar, sentinel
 from .db import (
     D,
     Error,
@@ -60,6 +60,7 @@ def dashboard(c):
         else "NO_QUALIFIED_STOCK"
         if funnel.latest(c)
         else "NOT_RUN_YET",
+        globalMacro=radar.latest_macro_summary(c),
     )
 
 
@@ -245,6 +246,8 @@ def page(c, kind, q, export=False):
             levels="level",
             signalTypes="signalType",
             pushStatuses="pushStatus",
+            queueTypes="queueType",
+            queueType="queueType",
             code="code",
         ).items():
             if q.get(key) and x.get(field) not in q[key].split(","):
@@ -293,6 +296,21 @@ SHEETS = {
         "历史回测明细",
         "code name buyDate buyPrice sellDate sellPrice shares sellReason totalFee netPnl returnPct",
         "代码 名称 买入日期 买入价 卖出日期 卖出价 股数 卖出原因 双边税费 净盈亏 收益率（%）",
+    ),
+    "RadarCommodities": (
+        "商品涨价与去库雷达",
+        "tradeDate symbol name marketSourceLabel latestPrice unit change1dPct change5dPct is60dHigh receipt5dChangePct basisLabel resonanceLabel benefitSectors pressureSectors holdingRelated dataDelayed updatedAt",
+        "交易日 代码 品种名称 市场来源 最新价 单位 当日涨跌(%) 近5日涨跌(%) 60日新高 5日仓单变化(%) 基差状态 共振等级 受益板块 承压板块 关联持仓 数据延迟 更新时间",
+    ),
+    "RadarEvents": (
+        "产业催化事件流",
+        "tradeDate publishedAt tier sourceTypeLabel sourceName zhTitle originalTitle anchoredSectors crowdingLabel holdingRelated bookmarked riskFoldedCount llmDegraded pushStatus",
+        "交易日 发布时间 事件等级 渠道类型 来源名称 中文标题 原始标题 锚定板块 拥挤度阶段 关联持仓 已收藏 折叠风险股数 大模型降级 推送状态",
+    ),
+    "RadarSandboxHistory": (
+        "投研推演沙盘复盘台账",
+        "createdTradeDate createdAt zhTitle inputPreview anchoredSectors crowdingLabel top3Stocks ret1dSector ret1dTop3 ret3dSector ret3dTop3 ret5dSector ret5dTop3 ret10dSector ret10dTop3 llmDegraded",
+        "推演日期 创建时间 推演标题 输入摘要 锚定板块 拥挤度阶段 前3核心股 1日板块(%) 1日Top3(%) 3日板块(%) 3日Top3(%) 5日板块(%) 5日Top3(%) 10日板块(%) 10日Top3(%) 大模型降级",
     ),
 }
 LABELS = dict(
@@ -345,6 +363,17 @@ LABELS = dict(
     OPS_QUOTES="行情中断",
     OPS_JOB_FAILED="任务失败",
     OPS_NAS_BACKUP_FAILED="网络备份失败",
+    RADAR="产业雷达",
+    RADAR_S_TIER="S级产业催化",
+    RADAR_HOLDING_COMMODITY="持仓商品异动",
+    RADAR_HOLDING_UNLOCK="持仓解禁预警",
+    RADAR_HOLDING_RISK="持仓风向预警",
+    RADAR_HOLDING_EARNINGS="持仓财报盲盒",
+    NOT_PUSHED="未推送",
+    SKIPPED_DAILY_LIMIT="已达日上限不推送",
+    S="S级",
+    A="A级",
+    B="B级",
 )
 
 
@@ -363,11 +392,19 @@ def workbook(kind, records):
     def cell(k, v):
         if v is None:
             return None
+        if isinstance(v, list):
+            return "、".join(str(x) for x in v)
         if k in (
             "boardAllowed",
             "intradayWatchEnabled",
             "capitalInsufficient",
             "removedFromToday",
+            "is60dHigh",
+            "holdingRelated",
+            "dataDelayed",
+            "bookmarked",
+            "llmUsed",
+            "llmDegraded",
         ):
             return "是" if v else "否"
         if k in (

@@ -18,9 +18,19 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from jsonschema import Draft202012Validator, FormatChecker
 from starlette.concurrency import run_in_threadpool
 
-from . import backtest, backup_service, config, funnel, ledger, paper, sentinel, views
+from . import (
+    backtest,
+    backup_service,
+    config,
+    funnel,
+    ledger,
+    paper,
+    radar,
+    sentinel,
+    views,
+)
 from . import db as db_mod
-from .adapters import ths
+from .adapters import radar_sources, ths
 from .db import (
     DOC,
     ROOT,
@@ -74,6 +84,14 @@ async def lifespan(app):
         )
         c.execute(
             "update backtest_runs set status='FAILED',error_message='服务重启',finished_at=? where status in ('RUNNING','PENDING')",
+            (stamp(),),
+        )
+        c.execute(
+            "update radar_runs set status='FAILED',error_message='服务重启',finished_at=? where status='RUNNING'",
+            (stamp(),),
+        )
+        c.execute(
+            "update radar_kronos_tasks set status='FAILED',error_message='服务重启',finished_at=? where status in ('PENDING','RUNNING')",
             (stamp(),),
         )
     scheduler = AsyncIOScheduler(timezone=TZ)
@@ -212,6 +230,51 @@ def dispatch(op, q, r, method):
             sentinel.poll(True)
         else:
             sentinel.paused = r["action"] == "PAUSE"
+    if op == "triggerRadarRun":
+        mode = r.get("mode", "FULL")
+        use_external = r.get("use_external", True)
+        if not radar.try_acquire_run_lock():
+            raise Error(
+                "radar",
+                "产业风口雷达批处理正在运行中，请稍候",
+                "TASK_CONFLICT",
+                409,
+            )
+        try:
+            run = radar.begin_radar_run(mode)
+
+            def _run_triggered():
+                try:
+                    radar.execute_radar_run(
+                        run["id"],
+                        mode=mode,
+                        use_external=use_external,
+                        _lock_acquired=True,
+                    )
+                finally:
+                    radar.release_run_lock()
+
+            threading.Thread(
+                target=_run_triggered,
+                name=f"radar-manual-{run['id']}",
+                daemon=True,
+            ).start()
+            return run
+        except Exception:
+            radar.release_run_lock()
+            raise
+    if op == "testRadarSource":
+        return radar_sources.test_source_connectivity(
+            r["source"],
+            rss_id=r.get("rss_id"),
+            sec_user_agent=r.get("sec_user_agent"),
+        )
+    if op == "quickAddWatchlistFromRadar":
+        with db(True) as c:
+            res = radar.quick_add_watchlist(c, r)
+        if res.get("taskId"):
+            radar.start_kronos_task_thread(res["taskId"], res["code"])
+        return res
     if op == "resendAlert":
         return sentinel.deliver(q["alertId"])
     code = q.get("code")
@@ -289,6 +352,61 @@ def dispatch(op, q, r, method):
             return ledger.delete(c, q["tradeId"])
         if op == "updatePositionDiscipline":
             return ledger.discipline(c, code, r)
+        # --- V2.0 Radar Operations ---
+        if op == "getRadarOverview":
+            return radar.get_overview(c)
+        if op == "getLatestRadarRun":
+            return radar.run_dto(
+                one(c, "select * from radar_runs order by id desc limit 1")
+            )
+        if op == "listRadarCommodities":
+            return radar.list_commodities(c, q)
+        if op == "exportRadarCommodities":
+            return views.workbook(
+                "RadarCommodities", radar.list_commodities(c, q, export=True)
+            )
+        if op == "listRadarSectorCrowding":
+            return radar.list_sector_crowding(c, q)
+        if op == "listRadarEvents":
+            return radar.list_events(c, q)
+        if op == "exportRadarEvents":
+            return views.workbook("RadarEvents", radar.list_events(c, q, export=True))
+        if op == "getRadarEventDetail":
+            return radar.get_event_detail(
+                c,
+                q["eventId"],
+                hide_unallowed_boards=bool(q.get("hideUnallowedBoards", False)),
+            )
+        if op == "toggleRadarEventBookmark":
+            return radar.toggle_event_bookmark(c, q["eventId"], bool(r["bookmarked"]))
+        if op == "analyzeRadarSandbox":
+            return radar.analyze_sandbox(c, r)
+        if op == "listRadarSandboxHistory":
+            return radar.list_sandbox_history(c, q)
+        if op == "exportRadarSandboxHistory":
+            return views.workbook(
+                "RadarSandboxHistory", radar.list_sandbox_history(c, q, export=True)
+            )
+        if op == "getRadarSandboxDetail":
+            return radar.get_sandbox_detail(c, q["runId"])
+        if op == "deleteRadarSandboxRun":
+            return radar.delete_sandbox_run(c, q["runId"])
+        if op == "getRadarKronosTask":
+            return radar.get_kronos_task(c, q["taskId"])
+        if op == "getStockRadarCheckup":
+            return radar.stock_checkup(c, code)
+        if op == "getRadarSettings":
+            return radar.get_radar_settings(c)
+        if op == "updateRadarSettings":
+            return radar.update_radar_settings(c, r)
+        if op == "resetRadarSettings":
+            return radar.reset_radar_settings(c)
+        if op == "createRadarRssSource":
+            return radar.create_rss_source(c, r)
+        if op == "updateRadarRssSource":
+            return radar.update_rss_source(c, q["rssId"], r)
+        if op == "deleteRadarRssSource":
+            return radar.delete_rss_source(c, q["rssId"])
         if op.startswith("list"):
             return views.page(c, op[4:], q)
         if op.startswith("export"):

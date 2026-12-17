@@ -107,6 +107,110 @@ def market():
 _DEFAULT_MARKET = market
 
 
+_ALERT_LOGS_V2_COLUMNS = (
+    "id",
+    "trade_date",
+    "triggered_at",
+    "level",
+    "queue_type",
+    "code",
+    "name",
+    "signal_type",
+    "dedup_key",
+    "trigger_price",
+    "reference_price",
+    "t1_sellable_shares",
+    "t1_frozen_shares",
+    "title",
+    "plain_advice",
+    "markdown_payload",
+    "push_status",
+    "retry_count",
+    "error_detail",
+)
+
+_ALERT_LOGS_V2_DDL = """
+CREATE TABLE alert_logs_v2 (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_date          TEXT    NOT NULL,
+    triggered_at        TEXT    NOT NULL,
+    level               TEXT    NOT NULL CHECK (level IN ('RED', 'ORANGE', 'GREEN', 'BLUE')),
+    queue_type          TEXT    NOT NULL CHECK (queue_type IN ('PORTFOLIO', 'WATCHLIST', 'MARKET', 'BRIEF', 'SYSTEM', 'RADAR')),
+    code                TEXT    NULL,
+    name                TEXT    NULL,
+    signal_type         TEXT    NOT NULL,
+    dedup_key           TEXT    NOT NULL,
+    trigger_price       TEXT    NULL,
+    reference_price     TEXT    NULL,
+    t1_sellable_shares  INTEGER NULL,
+    t1_frozen_shares    INTEGER NULL,
+    title               TEXT    NOT NULL,
+    plain_advice        TEXT    NOT NULL,
+    markdown_payload    TEXT    NOT NULL,
+    push_status         TEXT    NOT NULL CHECK (push_status IN ('DELIVERED', 'SUPPRESSED', 'MUTED', 'FAILED', 'SKIPPED_NO_WEBHOOK')),
+    retry_count         INTEGER NOT NULL DEFAULT 0,
+    error_detail        TEXT    NULL
+)
+"""
+
+_DEFAULT_RADAR_SOURCE_HEALTH = (
+    ("YAHOO", "Yahoo Finance（外盘/汇率/美股）", "UP", "待首次采集或连通体检"),
+    (
+        "SEC_EDGAR",
+        "SEC EDGAR Form 8-K",
+        "PAUSED",
+        "未配置包含联系邮箱的合规 User-Agent，已静默暂停（不影响其他数据源）",
+    ),
+    ("RSS", "全球权威财经与科技官网 RSS", "UP", "待首次采集或连通体检"),
+    ("THS_FUTURES", "同花顺公开期货/资讯/机构", "UP", "待首次采集或连通体检"),
+    ("AKSHARE", "AKShare 公开日历与现货", "UP", "待首次采集或连通体检"),
+)
+
+
+def _migrate_alert_logs_if_needed(c):
+    row = one(
+        c,
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='alert_logs'",
+    )
+    ddl = row.get("sql") or ""
+    if not ddl or "'RADAR'" in ddl:
+        return
+    existing_cols = [
+        r[1] for r in c.execute("PRAGMA table_info(alert_logs)").fetchall()
+    ]
+    cols = [col for col in _ALERT_LOGS_V2_COLUMNS if col in existing_cols]
+    col_list = ", ".join(cols)
+    c.execute("BEGIN IMMEDIATE")
+    try:
+        c.execute("DROP TABLE IF EXISTS alert_logs_v2")
+        c.execute(_ALERT_LOGS_V2_DDL)
+        c.execute(
+            f"INSERT INTO alert_logs_v2 ({col_list}) SELECT {col_list} FROM alert_logs"
+        )
+        c.execute("DROP TABLE alert_logs")
+        c.execute("ALTER TABLE alert_logs_v2 RENAME TO alert_logs")
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_alert_logs_query ON alert_logs(triggered_at DESC, level, push_status)"
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_alert_logs_dedup ON alert_logs(dedup_key, push_status)"
+        )
+        c.execute("COMMIT")
+    except Exception:
+        if c.in_transaction:
+            c.execute("ROLLBACK")
+        raise
+
+
+def _seed_radar_source_health(c):
+    c.executemany(
+        """INSERT OR IGNORE INTO radar_source_health
+        (source_key, display_name, status, consecutive_failures, message)
+        VALUES (?, ?, ?, 0, ?)""",
+        _DEFAULT_RADAR_SOURCE_HEALTH,
+    )
+
+
 def init_market(m):
     m.execute(OLAP[OLAP.index("\n") :])
 
@@ -114,6 +218,9 @@ def init_market(m):
 def init():
     with db() as c:
         c.executescript(SQL)
+        _migrate_alert_logs_if_needed(c)
+    with db(True) as c:
+        _seed_radar_source_health(c)
     with market() as m:
         init_market(m)
 

@@ -1,9 +1,10 @@
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
-from . import backup_service, config, funnel, ledger, news, paper
+from . import backup_service, config, funnel, ledger, news, paper, radar
 from .adapters import ths
 from .adapters.quote_router import Router
 from .db import (
@@ -38,9 +39,14 @@ inflight = set()
 last = {"portfolio": 0, "watchlist": 0}
 
 
-def session():
-    t = now().strftime("%H:%M")
-    if not trading(today()):
+def _clock(clock_override=None):
+    return clock_override if clock_override is not None else now()
+
+
+def session(clock=None):
+    cur = _clock(clock)
+    t = cur.strftime("%H:%M")
+    if not trading(cur.date().isoformat()):
         return "CLOSED_NON_TRADING_DAY"
     return (
         "TRADING"
@@ -154,13 +160,15 @@ def emit(
     *,
     job_name=None,
     news_id=None,
+    dedup_key=None,
+    trade_date_override=None,
     **extra,
 ):
-    day = today()
-    key = f"{day}:{code or 'SYS'}:{signal}"
-    if news_id:
+    day = trade_date_override or today()
+    key = dedup_key or f"{day}:{code or 'SYS'}:{signal}"
+    if news_id and not dedup_key:
         key = f"{day}:{code}:NEWS:{news_id}"
-    if job_name:
+    if job_name and not dedup_key:
         key += f":{job_name}"
     with db(True) as c:
         if (job_name or news_id) and one(
@@ -507,11 +515,12 @@ def brief(k, label):
         count = c.execute(
             "select count(*) from alert_logs where trade_date=?", (today(),)
         ).fetchone()[0]
+        radar_appendix = radar.brief_radar_appendix(c, k)
     plan = "休战防守" if level == "RED" else names or "暂无达标股，建议观望"
     emit(
         "BRIEF_" + k.upper(),
         label,
-        f"实盘浮盈亏 {overview['totalUnrealizedPnl']} 元，今日警报 {count} 条。{plan}。",
+        f"实盘浮盈亏 {overview['totalUnrealizedPnl']} 元，今日警报 {count} 条。{plan}。{radar_appendix}",
         queue="BRIEF",
     )
 
@@ -535,7 +544,7 @@ def notify_failure(name):
     )
 
 
-def job(name, fn, day, attempt):
+def job(name, fn, day, attempt, *, created_at=None):
     start = time.monotonic()
     stage_note = ""
     try:
@@ -564,7 +573,7 @@ def job(name, fn, day, attempt):
                 job_name=name,
                 status=state,
                 trade_date=day,
-                created_at=now().isoformat(),
+                created_at=created_at or now().isoformat(),
                 summary=summary,
                 duration_ms=int((time.monotonic() - start) * 1000),
             ),
@@ -589,20 +598,20 @@ def settle_paper_close(day, attempt=1, force_refresh=False):
         job("job_paper_close", paper.close, day, attempt)
 
 
-def tick():
+def tick(now=None):
     if not tick_lock.acquire(False):
         return
     try:
-        schedule()
+        schedule(clock=now)
     finally:
         tick_lock.release()
 
 
-def schedule():
+def schedule(clock=None):
     global funnel_future
-    clock = now()
+    clock = _clock(clock)
     t = clock.strftime("%H:%M")
-    day = today()
+    day = clock.date().isoformat()
     with db() as c:
         history = rows(
             c,
@@ -720,3 +729,147 @@ def schedule():
         funnel_future = pool.submit(job, "job_eod_sync", sync_eod, day, attempt)
     if t >= "15:15" and (attempt := due("job_paper_close")):
         settle_paper_close(day, attempt)
+    if (
+        os.getenv("MY_STOCK_RADAR_SCHEDULER", os.getenv("MY_STOCK_SCHEDULER", "1"))
+        != "0"
+    ):
+        schedule_radar(day, t, jobs, clock=clock)
+
+
+RADAR_DAILY_MAX_ATTEMPTS = 2
+RADAR_RETRY_COOLDOWN_SEC = 1800
+_radar_thread_lock = threading.Lock()
+_radar_thread: threading.Thread | None = None
+
+
+def wait_radar_jobs(timeout: float = 5.0) -> bool:
+    """Wait for any currently dispatched background radar thread to finish (used in tests/shutdown)."""
+    with _radar_thread_lock:
+        thread = _radar_thread
+    if thread is None:
+        return True
+    thread.join(timeout=timeout)
+    return not thread.is_alive()
+
+
+def _radar_daily_attempt(logs: list[dict], clock: datetime) -> int:
+    """Return next attempt number (1..RADAR_DAILY_MAX_ATTEMPTS) or 0 if done/cooled down.
+
+    Terminal states: any SUCCESS or WARN (PARTIAL) ends automatic retries for the day.
+    Failed runs retry at most once (max 2 total attempts/day) after >= 30 minutes cooldown.
+    """
+    if any(r["status"] in ("SUCCESS", "WARN") for r in logs):
+        return 0
+    failed = [r for r in logs if r["status"] == "FAILED"]
+    if len(failed) >= RADAR_DAILY_MAX_ATTEMPTS:
+        return 0
+    if failed:
+        last_ts = local_time(failed[-1]["created_at"])
+        if (clock - last_ts).total_seconds() < RADAR_RETRY_COOLDOWN_SEC:
+            return 0
+    return len(failed) + 1
+
+
+def _radar_intraday_due(logs: list[dict], clock: datetime, interval_sec: int) -> bool:
+    """Return True if no intraday radar log exists or the latest (any status) is >= interval_sec ago."""
+    if not logs:
+        return True
+    last_ts = local_time(logs[-1]["created_at"])
+    return (clock - last_ts).total_seconds() >= interval_sec
+
+
+def _dispatch_radar_async(
+    job_name: str,
+    mode: str,
+    day: str,
+    attempt: int,
+    clock: datetime,
+) -> bool:
+    """Acquire radar single-flight lock and launch radar batch in a daemon thread without blocking tick()."""
+    global _radar_thread
+    if not radar.try_acquire_run_lock():
+        return False
+
+    log_ts = clock.isoformat()
+
+    def _run_radar_job():
+        res = radar.run_radar_batch(mode=mode, use_external=True, _lock_acquired=True)
+        return res["status"]
+
+    def _worker():
+        try:
+            job(job_name, _run_radar_job, day, attempt, created_at=log_ts)
+        finally:
+            radar.release_run_lock()
+
+    try:
+        thread = threading.Thread(
+            target=_worker,
+            name=f"radar-{mode.lower()}",
+            daemon=True,
+        )
+        with _radar_thread_lock:
+            _radar_thread = thread
+        thread.start()
+        return True
+    except Exception:
+        radar.release_run_lock()
+        raise
+
+
+def schedule_radar(day=None, t=None, jobs=None, *, clock=None):
+    """Fault-isolated, non-blocking V2.0 radar scheduling (08:45 premarket / 15:45 postmarket / intraday poll)."""
+    try:
+        clock = _clock(clock)
+        day = day or clock.date().isoformat()
+        t = t or clock.strftime("%H:%M")
+        with db() as c:
+            rcfg = radar.radar_settings_row(c)
+            if jobs is None:
+                history = rows(
+                    c,
+                    "select job_name,status,created_at from system_job_logs where trade_date=? order by id",
+                    day,
+                )
+                jobs = {}
+                for row in history:
+                    jobs.setdefault(row["job_name"], []).append(row)
+        pre_time = rcfg.get("premarket_batch_time") or "08:45"
+        post_time = rcfg.get("postmarket_batch_time") or "15:45"
+        interval_sec = max(5, int(rcfg.get("intraday_interval_min") or 15)) * 60
+
+        if t >= pre_time:
+            pre_attempt = _radar_daily_attempt(
+                jobs.get("job_radar_premarket", []), clock
+            )
+            if pre_attempt:
+                if _dispatch_radar_async(
+                    "job_radar_premarket", "PREMARKET", day, pre_attempt, clock
+                ):
+                    return
+        if t >= post_time:
+            post_attempt = _radar_daily_attempt(
+                jobs.get("job_radar_postmarket", []), clock
+            )
+            if post_attempt:
+                if _dispatch_radar_async(
+                    "job_radar_postmarket", "POSTMARKET", day, post_attempt, clock
+                ):
+                    return
+        if (
+            session(clock) == "TRADING"
+            and not paused
+            and _radar_intraday_due(
+                jobs.get("job_radar_intraday", []), clock, interval_sec
+            )
+        ):
+            _dispatch_radar_async(
+                "job_radar_intraday",
+                "INTRADAY",
+                day,
+                1,
+                clock,
+            )
+    except Exception:
+        # Strict V1.0 fault isolation: V2.0 scheduler errors MUST NEVER affect V1.0 jobs
+        pass
