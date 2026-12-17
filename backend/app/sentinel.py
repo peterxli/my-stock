@@ -50,9 +50,11 @@ def session():
 
 
 def llm_status(s):
-    if not s.get("llm_base_url"):
+    base_url = (s.get("llm_base_url") or "").strip()
+    model_name = (s.get("llm_model_name") or "").strip()
+    if not base_url or not model_name:
         return "UNCONFIGURED"
-    return "OK" if config.llm_ok else "DEGRADED_TEMPLATE"
+    return "DEGRADED_TEMPLATE" if config.llm_ok is False else "OK"
 
 
 def watch(c, paper=False):
