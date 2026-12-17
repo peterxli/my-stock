@@ -1,4 +1,4 @@
-// Generated from OpenAPI v2.0.0 by generate.mjs
+// Generated from OpenAPI v3.0.0 by generate.mjs
 export type ErrorFieldDetail = { field: string; message: string };
 export type ErrorResponse = {
   code: string;
@@ -149,6 +149,37 @@ export type CandidateDto = {
   plainTomorrowPlan: string;
   intradayWatchEnabled: boolean;
   removedFromToday: boolean;
+  pickStyle?: PickStyle;
+  initialStyle?: PickStyle;
+  stageStatus?: V3StageStatus;
+  stageReason?: string;
+  inWideNet?: boolean;
+  passedPreliminary?: boolean;
+  sLurk?: number;
+  sBreak?: number;
+  sTrack?: number;
+  sKronos?: number;
+  sAi?: number | null;
+  sFinal?: number;
+  kronosP20?: string | null;
+  kronosP50?: string | null;
+  kronosP80?: string | null;
+  techSupportPrice?: string | null;
+  stopAnchorSource?: string;
+  targetFormulaNote?: string;
+  sectorCrowdingStage?: string;
+  catalystMatched?: boolean;
+  catalystSummary?: string;
+  preliminaryReason?: string;
+  aiVeto?: boolean;
+  aiVetoReason?: string;
+  aiCoreLogic?: string;
+  aiRiskAudit?: string;
+  noticeTitles?: string[];
+  noticeMissing?: boolean;
+  redTrialMode?: boolean;
+  positionScalePct?: number;
+  scoreBreakdown?: object;
 };
 export type CandidateApiResponse = {
   code: "OK";
@@ -165,6 +196,9 @@ export type DashboardDto = {
   candidateEmptyReason:
     "MARKET_RED" | "NO_QUALIFIED_STOCK" | "NOT_RUN_YET" | null | null;
   globalMacro?: RadarMacroSummaryDto | null;
+  activeStyle?: StrategyStyle;
+  redTrialBanner?: string | null;
+  latestRunSummary?: V3DashboardRunSummaryDto | null;
 };
 export type DashboardApiResponse = {
   code: "OK";
@@ -185,6 +219,7 @@ export type QuoteRefreshApiResponse = {
 export type TriggerFunnelRequest = {
   syncMarketData?: boolean;
   tradeDate?: string | null;
+  strategyStyle?: StrategyStyle;
 };
 export type FunnelRunDto = {
   id: number;
@@ -204,6 +239,19 @@ export type FunnelRunDto = {
   errorMessage?: string | null;
   startedAt: string;
   finishedAt?: string | null;
+  engineVersion?: string;
+  activeStyle?: StrategyStyle;
+  n1BoardSafe?: number;
+  n2WideNet?: number;
+  n3Preliminary?: number;
+  n4FinalSelected?: number;
+  llmCallsUsed?: number;
+  llmCallsBudget?: number;
+  llmDegradedReason?: string;
+  vetoCount?: number;
+  sectorCapReplacedCount?: number;
+  hallucinationDroppedCount?: number;
+  recalculatedAt?: string | null;
 };
 export type FunnelRunApiResponse = {
   code: "OK";
@@ -233,6 +281,37 @@ export type CandidatePageApiResponse = {
 export type CandidateWatchToggleRequest = {
   intradayWatchEnabled?: boolean;
   removedFromToday?: boolean;
+  pickStyle?: PickStyle;
+  initialStyle?: PickStyle;
+  stageStatus?: V3StageStatus;
+  stageReason?: string;
+  inWideNet?: boolean;
+  passedPreliminary?: boolean;
+  sLurk?: number;
+  sBreak?: number;
+  sTrack?: number;
+  sKronos?: number;
+  sAi?: number | null;
+  sFinal?: number;
+  kronosP20?: string | null;
+  kronosP50?: string | null;
+  kronosP80?: string | null;
+  techSupportPrice?: string | null;
+  stopAnchorSource?: string;
+  targetFormulaNote?: string;
+  sectorCrowdingStage?: string;
+  catalystMatched?: boolean;
+  catalystSummary?: string;
+  preliminaryReason?: string;
+  aiVeto?: boolean;
+  aiVetoReason?: string;
+  aiCoreLogic?: string;
+  aiRiskAudit?: string;
+  noticeTitles?: string[];
+  noticeMissing?: boolean;
+  redTrialMode?: boolean;
+  positionScalePct?: number;
+  scoreBreakdown?: object;
 };
 export type L1CheckRuleItem = {
   ruleKey: string;
@@ -318,6 +397,14 @@ export type StockDetailDto = {
   plainRiskTips: string;
   plainTomorrowPlan: string;
   newsList: StockNewsItemDto[];
+  pickStyle?: PickStyle;
+  stopAnchorSource?: string;
+  targetFormulaNote?: string;
+  kronosP20?: string | null;
+  kronosP50?: string | null;
+  kronosP80?: string | null;
+  techSupportPrice?: string | null;
+  aiCommitteeArchive?: AiCommitteeArchiveDto | null;
 };
 export type StockDetailApiResponse = {
   code: "OK";
@@ -528,6 +615,8 @@ export type PaperPositionDto = {
   trailingActivated: boolean;
   trailingStopPrice?: string | null;
   pendingLimitDownSell: boolean;
+  pickStyle?: PickStyle;
+  entryTempLevel?: TemperatureLevel;
 };
 export type PaperOverviewDto = {
   initialCapital: string;
@@ -540,6 +629,9 @@ export type PaperOverviewDto = {
   totalClosedTrades: number;
   positions: PaperPositionDto[];
   navCurve: NavComparePointDto[];
+  styleStats?: DualStyleStatsDto | null;
+  recentMatchLogs?: PaperMatchLogDto[];
+  showV3ResetHint?: boolean;
 };
 export type PaperOverviewApiResponse = {
   code: "OK";
@@ -561,6 +653,9 @@ export type PaperTradeDto = {
   totalFee: string;
   realizedNetPnl?: string | null;
   returnPct?: string | null;
+  pickStyle?: PickStyle;
+  entryTempLevel?: TemperatureLevel;
+  stopLossPrice?: string | null;
 };
 export type PaperTradePageDto = {
   items: PaperTradeDto[];
@@ -587,6 +682,10 @@ export type BacktestCreateRequest = {
   trailingDrawdownPct?: string;
   timeStopTradingDays?: number;
   enableTemperatureGate?: boolean;
+  strategyStyle?: StrategyStyle;
+  stopCorridorMinPct?: string;
+  stopCorridorMaxPct?: string;
+  enableRedTrial?: boolean;
 };
 export type BacktestCurvePointDto = {
   date: string;
@@ -612,6 +711,8 @@ export type BacktestRunDto = {
   errorMessage?: string | null;
   startedAt: string;
   finishedAt?: string | null;
+  strategyStyle?: StrategyStyle;
+  styleStats?: DualStyleStatsDto | null;
 };
 export type BacktestRunApiResponse = {
   code: "OK";
@@ -644,6 +745,9 @@ export type BacktestTradeDto = {
   totalFee: string;
   netPnl: string;
   returnPct: string;
+  pickStyle?: PickStyle;
+  entryTempLevel?: TemperatureLevel;
+  stopLossPrice?: string | null;
 };
 export type BacktestTradePageDto = {
   items: BacktestTradeDto[];
@@ -1305,6 +1409,139 @@ export type RadarSourceTestApiResponse = {
     sampleCount: number;
   };
 };
+export type StrategyStyle = "CONSERVATIVE" | "BALANCED" | "AGGRESSIVE";
+export type PickStyle = "LURK" | "BREAKOUT" | "WATCHING";
+export type V3StageStatus =
+  | "FINAL_SELECTED"
+  | "FINAL_ELIMINATED"
+  | "VETOED"
+  | "PRELIMINARY_ELIMINATED"
+  | "LOW_RR"
+  | "SECTOR_CAP_REPLACED"
+  | "WATCHLIST_ONLY";
+export type V3EngineSettingsDto = {
+  strategyStyle: StrategyStyle;
+  quotaGreen: number;
+  quotaYellow: number;
+  quotaRed: number;
+  redPositionScalePct: number;
+  wideNetSize: number;
+  stopCorridorMinPct: string;
+  stopCorridorMaxPct: string;
+  breakoutP80WeightPct: number;
+  minRrBalanced: string;
+  minRrConservative: string;
+  minRrAggressive: string;
+  maxLlmCallsPerRun: number;
+  maxPerSector: number;
+  breakoutGapAbortPct: string;
+  updatedAt: string;
+};
+export type V3EngineSettingsUpdateRequest = {
+  strategyStyle?: StrategyStyle;
+  quotaGreen?: number;
+  quotaYellow?: number;
+  quotaRed?: number;
+  redPositionScalePct?: number;
+  wideNetSize?: number;
+  stopCorridorMinPct?: string;
+  stopCorridorMaxPct?: string;
+  breakoutP80WeightPct?: number;
+  minRrBalanced?: string;
+  minRrConservative?: string;
+  minRrAggressive?: string;
+  maxLlmCallsPerRun?: number;
+  maxPerSector?: number;
+  breakoutGapAbortPct?: string;
+};
+export type V3EngineSettingsApiResponse = {
+  code: "OK";
+  message: string;
+  requestId: string;
+  data: V3EngineSettingsDto;
+};
+export type StrategyStyleSwitchRequest = {
+  strategyStyle: StrategyStyle;
+  recalculateNow?: boolean;
+};
+export type StrategyStyleSwitchDto = {
+  strategyStyle: StrategyStyle;
+  recalculated: boolean;
+  llmCallsUsed: number;
+  message: string;
+  run?: FunnelRunDto | null;
+  topCandidates: CandidateDto[];
+};
+export type StrategyStyleSwitchApiResponse = {
+  code: "OK";
+  message: string;
+  requestId: string;
+  data: StrategyStyleSwitchDto;
+};
+export type V3DashboardRunSummaryDto = {
+  runId: number;
+  tradeDate: string;
+  activeStyle: StrategyStyle;
+  n0Universe: number;
+  n1BoardSafe: number;
+  n2WideNet: number;
+  n3Preliminary: number;
+  n4FinalSelected: number;
+  llmCallsUsed: number;
+  llmDegraded: boolean;
+  quotaLabel: string;
+};
+export type AiCommitteeArchiveDto = {
+  runId: number;
+  tradeDate: string;
+  stageStatus: V3StageStatus;
+  stageReason: string;
+  initialStyle: PickStyle;
+  finalStyle: PickStyle;
+  sTrack: number;
+  sKronos: number;
+  sAi?: number | null;
+  sFinal: number;
+  aiVeto: boolean;
+  aiVetoReason: string;
+  aiCoreLogic: string;
+  aiRiskAudit: string;
+  noticeTitles: string[];
+  noticeMissing: boolean;
+  preliminaryReason?: string;
+  catalystSummary?: string;
+};
+export type StyleMetricDto = {
+  pickStyle: "LURK" | "BREAKOUT";
+  totalTrades: number;
+  closedTrades: number;
+  winRatePct?: string | null;
+  profitLossRatio?: string | null;
+  netPnl: string;
+  avgReturnPct?: string | null;
+};
+export type DualStyleStatsDto = {
+  lurk: StyleMetricDto;
+  breakout: StyleMetricDto;
+};
+export type PaperMatchLogDto = {
+  id: number;
+  tradeDate: string;
+  code: string;
+  name: string;
+  pickStyle: "LURK" | "BREAKOUT";
+  action:
+    | "FILLED"
+    | "SKIPPED_GAP_TOO_HIGH"
+    | "SKIPPED_LIMIT_UP"
+    | "SKIPPED_NO_CASH"
+    | "SKIPPED_RED_CAP";
+  openPrice?: string | null;
+  limitPrice?: string | null;
+  gapPct?: string | null;
+  reason: string;
+  createdAt: string;
+};
 export interface Operations {
   getHealth: { params: {}; result: HealthApiResponse["data"] };
   getDashboard: { params: {}; result: DashboardApiResponse["data"] };
@@ -1326,6 +1563,10 @@ export interface Operations {
       sectors?: string;
       tier?: CandidateTier;
       minRrOnly?: boolean;
+      pickStyles?: string;
+      stageStatuses?: string;
+      catalystOnly?: boolean;
+      wideNetOnly?: boolean;
       page?: number;
       pageSize?: 50 | 200;
     };
@@ -1339,8 +1580,25 @@ export interface Operations {
       patterns?: string;
       sectors?: string;
       minRrOnly?: boolean;
+      pickStyles?: string;
+      stageStatuses?: string;
+      catalystOnly?: boolean;
+      wideNetOnly?: boolean;
     };
     result: Blob;
+  };
+  switchStrategyStyle: {
+    params: { body: StrategyStyleSwitchRequest };
+    result: StrategyStyleSwitchApiResponse["data"];
+  };
+  getV3Settings: { params: {}; result: V3EngineSettingsApiResponse["data"] };
+  updateV3Settings: {
+    params: { body: V3EngineSettingsUpdateRequest };
+    result: V3EngineSettingsApiResponse["data"];
+  };
+  resetV3Settings: {
+    params: { body: ConfirmActionRequest };
+    result: V3EngineSettingsApiResponse["data"];
   };
   toggleCandidateWatch: {
     params: { candidateId: number; body: CandidateWatchToggleRequest };
@@ -1455,8 +1713,16 @@ export interface Operations {
   };
   getPaperOverview: { params: {}; result: PaperOverviewApiResponse["data"] };
   listPaperTrades: {
-    params: { page?: number; pageSize?: 50 | 200 };
+    params: {
+      pickStyle?: "LURK" | "BREAKOUT";
+      page?: number;
+      pageSize?: 50 | 200;
+    };
     result: PaperTradePageApiResponse["data"];
+  };
+  exportPaperTrades: {
+    params: { pickStyle?: "LURK" | "BREAKOUT" };
+    result: Blob;
   };
   resetPaperAccount: {
     params: { body: ConfirmActionRequest };
@@ -1650,6 +1916,10 @@ export const routes = {
   triggerFunnelRun: ["POST", "/screener/runs/trigger"],
   listScreenerCandidates: ["GET", "/screener/candidates"],
   exportScreenerCandidates: ["GET", "/screener/candidates/export"],
+  switchStrategyStyle: ["POST", "/screener/style"],
+  getV3Settings: ["GET", "/screener/v3/settings"],
+  updateV3Settings: ["PUT", "/screener/v3/settings"],
+  resetV3Settings: ["POST", "/screener/v3/settings/reset"],
   toggleCandidateWatch: [
     "PATCH",
     "/screener/candidates/{candidateId}/watch-toggle",
@@ -1676,6 +1946,7 @@ export const routes = {
   previewTradeFee: ["POST", "/portfolio/fee-preview"],
   getPaperOverview: ["GET", "/paper/overview"],
   listPaperTrades: ["GET", "/paper/trades"],
+  exportPaperTrades: ["GET", "/paper/trades/export"],
   resetPaperAccount: ["POST", "/paper/reset"],
   listBacktests: ["GET", "/backtests"],
   createBacktest: ["POST", "/backtests"],

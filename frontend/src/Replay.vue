@@ -1,10 +1,17 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
-import { NButton, NSelect, NEmpty } from "naive-ui";
+import { NButton, NEmpty, NSelect, NTag } from "naive-ui";
 import { Download } from "@lucide/vue";
 import { api, download, useDesk } from "./api";
 import { listing } from "./list";
-import { cn, signed, tone } from "./labels";
+import {
+  cn,
+  pickStyleLabel,
+  signed,
+  temperature,
+  tempTagType,
+  tone,
+} from "./labels";
 import type { BacktestTradeDto } from "./contract";
 import Pager from "./Pager.vue";
 import State from "./State.vue";
@@ -71,23 +78,50 @@ function exportTrades() {
         <div
           v-for="t in data.items"
           :key="t.id"
-          class="bento-inner grid grid-cols-2 lg:grid-cols-5 gap-2 num"
+          class="bento-inner grid grid-cols-2 lg:grid-cols-6 gap-2 num"
         >
           <div>
             <div class="font-bold">{{ t.name }} {{ t.code }}</div>
-            <div class="muted-text">{{ t.shares }} 股</div>
+            <div class="row gap-1 mt-0.5">
+              <NTag
+                v-if="t.pickStyle"
+                size="tiny"
+                round
+                :bordered="false"
+                :class="
+                  t.pickStyle === 'LURK'
+                    ? 'pick-tag-lurk'
+                    : t.pickStyle === 'BREAKOUT'
+                      ? 'pick-tag-breakout'
+                      : ''
+                "
+              >
+                {{ pickStyleLabel(t.pickStyle) }}
+              </NTag>
+              <NTag
+                v-if="t.entryTempLevel"
+                size="tiny"
+                :bordered="false"
+                :type="tempTagType(t.entryTempLevel)"
+              >
+                {{ temperature[t.entryTempLevel] }}
+              </NTag>
+            </div>
           </div>
           <div>
             <div>买入 {{ t.buyPrice }}</div>
-            <div class="muted-text">{{ t.buyDate }}</div>
+            <div class="muted-text">{{ t.buyDate }} · {{ t.shares }} 股</div>
           </div>
           <div>
             <div>卖出 {{ t.sellPrice }}</div>
             <div class="muted-text">{{ t.sellDate }}</div>
           </div>
           <div>
-            <div>{{ cn(t.sellReason) }}</div>
+            <div>动态止损 {{ t.stopLossPrice ?? "—" }}</div>
             <div class="muted-text">税费 {{ t.totalFee }}</div>
+          </div>
+          <div>
+            <div>{{ cn(t.sellReason) }}</div>
           </div>
           <div>
             <div>

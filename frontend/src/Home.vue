@@ -1,39 +1,46 @@
 <script setup lang="ts">
-import { ref, computed, watch } from "vue";
-import { NButton, NTag, NAlert, NEmpty } from "naive-ui";
+import { computed, ref, watch } from "vue";
 import {
-  RefreshCw,
-  Play,
-  Globe,
-  TrendingUp,
-  TrendingDown,
-  Minus,
-  ArrowRight,
-  ArrowUpRight,
-  Flame,
-  ShieldCheck,
+  NAlert,
+  NButton,
+  NEmpty,
+  NRadioButton,
+  NRadioGroup,
+  NTag,
+} from "naive-ui";
+import {
   AlertTriangle,
-  Plus,
-  EyeOff,
-  ChevronDown,
-  ChevronUp,
+  ArrowRight,
+  Flame,
+  Globe,
+  Minus,
+  Play,
+  RefreshCw,
+  ShieldCheck,
+  TrendingDown,
+  TrendingUp,
 } from "@lucide/vue";
-import { api, resource, useDesk, poll } from "./api";
+import { api, Fault, poll, resource, useDesk, v3Api } from "./api";
 import {
   cn,
-  temperature,
-  tone,
-  signed,
   macroRegimeLabel,
+  signed,
+  strategyStyleLabel,
+  strategyStyles,
+  temperature,
+  tempTagType,
+  tone,
 } from "./labels";
-import State from "./State.vue";
+import type { CandidateDto, StrategyStyle } from "./contract";
 import Positions from "./Positions.vue";
 import Sentinel from "./Sentinel.vue";
-import Summary from "./Summary.vue";
+import State from "./State.vue";
+import V3PickCard from "./V3PickCard.vue";
 
 const desk = useDesk();
-const expanded = ref(false);
 const running = ref(false);
+const switchingStyle = ref(false);
+const watchingCode = ref<string | null>(null);
 
 poll(5000, async () => {
   if (!running.value) return;
@@ -60,15 +67,53 @@ const t = computed(() => d.value?.temperature);
 const red = computed(() => t.value?.level === "RED");
 const macro = computed(() => d.value?.globalMacro ?? null);
 
+const activeStyle = ref<StrategyStyle>("BALANCED");
+watch(
+  () => d.value?.activeStyle ?? d.value?.latestRunSummary?.activeStyle,
+  (st) => {
+    if (st) activeStyle.value = st;
+  },
+  { immediate: true },
+);
+
+const styleSwitchOptions = (
+  Object.entries(strategyStyles) as [StrategyStyle, string][]
+).map(([value, label]) => ({ value, label }));
+
 const picks = computed(
   () =>
     d.value?.topCandidates.filter(
-      (x) => !x.removedFromToday && x.tier === "TOP_PICK",
+      (x) =>
+        !x.removedFromToday &&
+        (x.stageStatus
+          ? x.stageStatus === "FINAL_SELECTED"
+          : x.tier === "TOP_PICK"),
     ) ?? [],
 );
 
+const llmDegraded = computed(() =>
+  Boolean(d.value?.latestRunSummary?.llmDegraded),
+);
+
+const quotaBadgeText = computed(() => {
+  if (d.value?.latestRunSummary?.quotaLabel) {
+    return d.value.latestRunSummary.quotaLabel;
+  }
+  if (!t.value) return `今日精选 ${picks.value.length} 只`;
+  if (t.value.level === "RED")
+    return `红灯防守 · 轻仓试错 ${picks.value.length} 只`;
+  if (t.value.level === "YELLOW")
+    return `黄灯震荡 · 今日精选 ${picks.value.length} 只`;
+  return `绿灯进攻 · 今日精选 ${picks.value.length} 只`;
+});
+
+const redBannerText = computed(
+  () =>
+    d.value?.redTrialBanner ||
+    `大盘处于红灯防守期：本日降档精选 ${picks.value.length} 只抗跌或强催化主板标的，单票建议仓位已自动减半，务必轻仓试错或等待企稳`,
+);
+
 watch(() => desk.revision, retry);
-watch(red, () => (expanded.value = false));
 
 poll(30000, () => {
   if (
@@ -91,10 +136,76 @@ function refresh() {
 
 function run() {
   desk.act(async () => {
-    const r = await api("triggerFunnelRun");
-    running.value = r.status === "RUNNING";
+    try {
+      const r = await v3Api.triggerFunnelRun({
+        strategyStyle: activeStyle.value,
+      });
+      running.value = r.status === "RUNNING";
+      retry();
+      return "已启动 V3.0 三阶段选股引擎，预计 3–5 分钟内完成，完成后将自动刷新页面";
+    } catch (e) {
+      if (e instanceof Fault && (e.code === "TASK_CONFLICT" || e.status === 409)) {
+        return "当前已有选股任务正在运行，请等待本轮完成后再操作";
+      }
+      throw e;
+    }
+  });
+}
+
+async function onStyleSwitch(nextStyle: StrategyStyle) {
+  if (switchingStyle.value || nextStyle === activeStyle.value) return;
+  const prev = activeStyle.value;
+  activeStyle.value = nextStyle;
+  switchingStyle.value = true;
+  try {
+    await v3Api.switchStrategyStyle(nextStyle, true);
     retry();
-    return "盘后选股 · " + cn(r.status);
+    desk.tell(
+      `已切换为「${strategyStyleLabel(nextStyle)}」模式，已基于当日 35 强候选与 AI 评分刷新精选排序与建议仓位`,
+    );
+  } catch (e) {
+    activeStyle.value = prev;
+    desk.tell((e as Error).message || "切换作战风格失败，请重试");
+  } finally {
+    switchingStyle.value = false;
+  }
+}
+
+function bookCandidate(c: CandidateDto) {
+  desk.book({
+    code: c.code,
+    name: c.name,
+    latestClose: c.buyMid ?? c.latestClose,
+    stopLossPrice: c.stopLossPrice,
+    targetPrice: c.targetPrice,
+    suggestedShares: c.suggestedShares,
+  });
+}
+
+function addWatch(c: CandidateDto) {
+  watchingCode.value = c.code;
+  desk.act(async () => {
+    try {
+      await api("addWatchlistItem", {
+        body: { code: c.code, intradayWatchEnabled: Boolean(c.boardAllowed) },
+      });
+      return `已将「${c.name}」加入自选观察股`;
+    } finally {
+      watchingCode.value = null;
+    }
+  });
+}
+
+function removeToday(c: CandidateDto) {
+  desk.act(async () => {
+    await api("toggleCandidateWatch", {
+      candidateId: c.id,
+      body: {
+        removedFromToday: true,
+        intradayWatchEnabled: false,
+      },
+    });
+    retry();
   });
 }
 
@@ -260,159 +371,93 @@ const macroTagType = computed(() => {
       </div>
     </section>
 
-    <NAlert v-if="red" type="error" class="mt-3">
-      大盘处于防守期，已自动暂停新买点推荐，请专注现有持仓止损保护
-    </NAlert>
-
+    <!-- V1.0 实盘持仓置顶盯盘区（100% 零回归） -->
     <Positions :items="d.positions" />
 
-    <h2 class="section-heading">
-      <span>今日精选作战清单</span>
-      <RouterLink to="/screener" class="link-anchor text-[13px]">
-        查看选股漏斗
-        <ArrowRight :size="14" />
-      </RouterLink>
-    </h2>
+    <!-- V3.0 今日精选作战清单标题行（作战风格快捷切换 + 配额徽章 + 35 强轨迹直达） -->
+    <div class="section-heading justify-between">
+      <div class="row gap-2">
+        <span>今日精选作战清单</span>
+        <NTag size="small" type="info" :bordered="false">
+          作战风格：{{ strategyStyleLabel(activeStyle) }}
+        </NTag>
+        <NTag
+          size="small"
+          :type="tempTagType(t?.level)"
+          :bordered="false"
+          class="num"
+        >
+          {{ quotaBadgeText }}
+        </NTag>
+      </div>
 
-    <NAlert v-if="t?.level === 'YELLOW'" type="warning" class="mb-3">
-      震荡期仅保留高安全垫回调低吸标的，建议总仓位不超 50%
+      <div class="row gap-2">
+        <NRadioGroup
+          :value="activeStyle"
+          size="small"
+          name="home-strategy-style"
+          :disabled="switchingStyle || desk.busy"
+          @update:value="(v: StrategyStyle) => onStyleSwitch(v)"
+        >
+          <NRadioButton
+            v-for="opt in styleSwitchOptions"
+            :key="opt.value"
+            :value="opt.value"
+            :label="opt.label"
+          />
+        </NRadioGroup>
+
+        <RouterLink
+          to="/screener?tab=widenet"
+          class="link-anchor text-[13px] shrink-0"
+        >
+          查看 35 强审评轨迹
+          <ArrowRight :size="14" />
+        </RouterLink>
+      </div>
+    </div>
+
+    <NAlert v-if="llmDegraded" type="warning" class="mb-3">
+      自建大模型暂未连通，本轮已自动切换为「双赛道量化 + V2.0 催化 + Kronos」降级模式产出精选
     </NAlert>
 
-    <NAlert v-if="red" type="error" class="mb-3 danger">
-      <div class="row justify-between">
-        <span>
-          当前市场温度为「红灯·防守期」，系统已自动暂停推送新买点，仅专注保护现有持仓
-        </span>
-        <NButton
-          size="small"
-          secondary
-          type="error"
-          :aria-expanded="expanded"
-          @click="expanded = !expanded"
-        >
-          <template #icon>
-            <ChevronUp v-if="expanded" :size="14" />
-            <ChevronDown v-else :size="14" />
-          </template>
-          {{ expanded ? "收起" : "仍要查看候选参考" }}
-        </NButton>
+    <NAlert v-if="t?.level === 'YELLOW'" type="warning" class="mb-3">
+      震荡期建议控制总仓位不超 {{ t.suggestedPosMax }}%，优先遵循双风格动态支撑止损与仓位配额纪律
+    </NAlert>
+
+    <!-- V3.0 红灯防守日不再折叠为空白，直接展示醒目红色防守横幅 + 轻仓试错卡片 -->
+    <NAlert v-if="red" type="error" class="mb-3 v3-red-banner">
+      <div class="row gap-2">
+        <Flame :size="16" class="shrink-0" />
+        <span>{{ redBannerText }}</span>
       </div>
     </NAlert>
 
-    <NAlert v-if="red && expanded && picks.length" type="warning" class="mb-3">
-      红灯防守参考 · 不触发盘中低吸推送
-    </NAlert>
-
-    <div v-if="(!red || expanded) && !picks.length" class="bento-card">
+    <div v-if="!picks.length" class="bento-card">
       <NEmpty
         :description="
-          red
-            ? '红灯防守期已跳过新买点推荐'
-            : d.candidateEmptyReason === 'NOT_RUN_YET'
-              ? cn('NOT_RUN_YET')
-              : d.topCandidates.length
-                ? '已移出今日观察'
-                : '今日无高胜算机会，建议观望 · ' + cn('NO_QUALIFIED_STOCK')
+          d.candidateEmptyReason === 'NOT_RUN_YET'
+            ? cn('NOT_RUN_YET')
+            : d.topCandidates.length
+              ? '已移出今日观察'
+              : '全市场当前处于极端流动性枯竭或系统性风险状态，底线安全排雷后无合格可买主板标的，建议空仓观望'
         "
       />
     </div>
 
-    <div v-else-if="t && (!red || expanded)" class="bento-grid">
-      <article
+    <div v-else class="bento-grid">
+      <V3PickCard
         v-for="c in picks"
-        :key="c.id"
-        class="bento-card flex flex-col gap-3"
-      >
-        <div class="row justify-between">
-          <div class="row">
-            <h3 class="m-0 text-[16px] font-bold">{{ c.name }}</h3>
-            <span class="muted-text num">{{ c.code }}</span>
-          </div>
-          <NTag size="small" type="info" :bordered="false" class="num">
-            盈亏比 {{ c.rrRatio ?? "—" }}
-          </NTag>
-        </div>
-
-        <div class="row">
-          <NTag size="tiny" :bordered="false">
-            {{ c.sectorName }} · {{ cn(c.board) }}
-          </NTag>
-          <span class="muted-text">
-            {{ cn(c.patternType) }} · {{ cn(c.source) }}
-          </span>
-        </div>
-
-        <div class="bento-inner grid grid-cols-2 gap-3 num">
-          <div>
-            <span class="metric-label">建议低吸区间</span>
-            <span class="metric-value text-[17px]">
-              {{ c.buyLow ?? "—" }} ~ {{ c.buyHigh ?? "—" }}
-            </span>
-          </div>
-          <div>
-            <span class="metric-label"
-              >建议买入 · 约 {{ c.suggestedAmount }} 元</span
-            >
-            <span class="metric-value text-[17px]">{{ c.suggestedShares }} 股</span>
-          </div>
-          <div>
-            <span class="metric-label">铁律止损价</span>
-            <span class="metric-value text-[17px]">
-              {{ c.stopLossPrice ?? "—" }}
-              <span v-if="c.stopLossPct" class="down text-[13px] ml-1">
-                -{{ Math.abs(+c.stopLossPct) }}%
-              </span>
-            </span>
-          </div>
-          <div>
-            <span class="metric-label">第一目标价</span>
-            <span class="metric-value text-[17px]">
-              {{ c.targetPrice ?? "—" }}
-              <span class="up text-[13px] ml-1">
-                {{ signed(c.targetGainPct, "%") }}
-              </span>
-            </span>
-          </div>
-        </div>
-
-        <NAlert v-if="c.capitalInsufficient" type="warning" :bordered="false">
-          当前可用资金不足买 1 手（100 股）
-        </NAlert>
-
-        <Summary :item="c" />
-
-        <div class="row pt-3 mt-auto border-t border-[var(--line)]">
-          <RouterLink :to="'/stock/' + c.code" class="link-anchor text-[13px]">
-            查看 K 线与 Kronos 预测
-            <ArrowUpRight :size="14" />
-          </RouterLink>
-          <div class="row ml-auto">
-            <NButton size="small" type="primary" secondary @click="desk.book(c)">
-              <template #icon><Plus :size="13" /></template>
-              已买入 · 5 秒记账
-            </NButton>
-            <NButton
-              size="small"
-              quaternary
-              @click="
-                desk.act(async () => {
-                  await api('toggleCandidateWatch', {
-                    candidateId: c.id,
-                    body: {
-                      removedFromToday: true,
-                      intradayWatchEnabled: false,
-                    },
-                  });
-                  retry();
-                })
-              "
-            >
-              <template #icon><EyeOff :size="13" /></template>
-              移出今日观察
-            </NButton>
-          </div>
-        </div>
-      </article>
+        :key="c.id || c.code"
+        :candidate="c"
+        :red-mode="red"
+        :llm-degraded="llmDegraded"
+        :show-remove-today="true"
+        :watching-busy="watchingCode === c.code"
+        @book="bookCandidate"
+        @watch="addWatch"
+        @remove-today="removeToday"
+      />
     </div>
   </template>
 </template>

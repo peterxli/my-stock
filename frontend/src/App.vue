@@ -168,7 +168,7 @@ onMounted(async () => {
             </nav>
 
             <footer v-if="!desk.sidebarCollapsed" class="sidebar-footer">
-              内网金融作战台 V2.0<br />仅记录券商已成交交易
+              内网金融作战台 V3.0<br />两级 AI 投委会 · 仅记已成交
             </footer>
           </aside>
 

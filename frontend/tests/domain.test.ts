@@ -274,7 +274,7 @@ it("全部契约映射", () => {
     Object.values(v).forEach(check);
   };
   check(spec);
-  expect(Object.keys(routes)).toHaveLength(70);
+  expect(Object.keys(routes)).toHaveLength(75);
   expect(signals.TRAILING_STOP).toBe("移动止盈");
   expect(pushes.FAILED).toBe("推送失败");
   expect(temperature.RED).toBe("红灯·防守期");

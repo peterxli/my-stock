@@ -7,6 +7,7 @@ import type {
   SettingsDto,
   SettingsUpdateRequest,
   TradeSide,
+  V3EngineSettingsUpdateRequest,
 } from "./contract";
 
 export const cash = (s: unknown) =>
@@ -326,6 +327,106 @@ export function checkRadarSettings(
 
   if (!s.premarketBatchTime) errs.premarketBatchTime = "请选择盘前批处理时间";
   if (!s.postmarketBatchTime) errs.postmarketBatchTime = "请选择盘后批处理时间";
+
+  return errs;
+}
+
+// ===== V3.0 PRD_V3.0 Section 6.1 & Appendix A.3 Validation Rules =====
+const VALID_V3_STYLES = new Set(["CONSERVATIVE", "BALANCED", "AGGRESSIVE"]);
+
+function parseDecimal(raw: unknown): { ok: boolean; value: number; text: string } {
+  const text = raw == null ? "" : String(raw).trim();
+  if (!text || !/^\d+(\.\d+)?$/.test(text)) return { ok: false, value: NaN, text };
+  const value = Number(text);
+  return { ok: Number.isFinite(value), value, text };
+}
+
+export function checkV3Settings(
+  s: V3EngineSettingsUpdateRequest,
+): Record<string, string> {
+  const errs: Record<string, string> = {};
+
+  if (!s.strategyStyle || !VALID_V3_STYLES.has(s.strategyStyle)) {
+    errs.strategyStyle = "请选择有效的默认作战风格";
+  }
+
+  const qg = Number(s.quotaGreen);
+  const qy = Number(s.quotaYellow);
+  const qr = Number(s.quotaRed);
+  const qgValid = Number.isInteger(qg) && qg >= 2 && qg <= 6;
+  const qyValid = Number.isInteger(qy) && qy >= 1 && qy <= 5;
+  const qrValid = Number.isInteger(qr) && qr >= 0 && qr <= 2;
+
+  if (!qgValid) errs.quotaGreen = "绿灯每日精选配额上限须在 2–6 之间";
+  if (!qyValid) errs.quotaYellow = "黄灯每日精选配额上限须在 1–5 之间";
+  if (!qrValid) errs.quotaRed = "红灯每日精选配额上限须在 0–2 之间";
+  if (qgValid && qyValid && qrValid) {
+    if (qr > qy) {
+      errs.quotaRed = "每日精选配额须满足红灯不高于黄灯、黄灯不高于绿灯";
+    } else if (qy > qg) {
+      errs.quotaYellow = "每日精选配额须满足红灯不高于黄灯、黄灯不高于绿灯";
+    }
+  }
+
+  const redScale = Number(s.redPositionScalePct);
+  if (!Number.isInteger(redScale) || redScale < 20 || redScale > 60) {
+    errs.redPositionScalePct = "红灯仓位折算比例须在 20%–60% 之间";
+  }
+
+  const wideNet = Number(s.wideNetSize);
+  if (!Number.isInteger(wideNet) || wideNet < 20 || wideNet > 50) {
+    errs.wideNetSize = "宽网候选池数量须在 20–50 只之间";
+  }
+
+  const stopMin = parseDecimal(s.stopCorridorMinPct);
+  const stopMax = parseDecimal(s.stopCorridorMaxPct);
+  const stopMinInRange =
+    stopMin.ok && stopMin.value >= 2.0 && stopMin.value <= 5.0;
+  const stopMaxInRange =
+    stopMax.ok && stopMax.value >= 5.0 && stopMax.value <= 12.0;
+  if (!stopMinInRange || (stopMax.ok && stopMin.value >= stopMax.value)) {
+    errs.stopCorridorMinPct = "止损走廊下限须在 2%–5% 之间且低于上限";
+  }
+  if (!stopMaxInRange) {
+    errs.stopCorridorMaxPct = "止损走廊上限须在 5%–12% 之间";
+  }
+
+  const p80 = Number(s.breakoutP80WeightPct);
+  if (!Number.isInteger(p80) || p80 < 0 || p80 > 80) {
+    errs.breakoutP80WeightPct = "突破型有效目标价 P80 权重须在 0%–80% 之间";
+  }
+
+  const rrFields = [
+    ["minRrBalanced", "均衡波段盈亏比底线须在 1.0–3.0 之间"],
+    ["minRrConservative", "保守稳健盈亏比底线须在 1.0–3.0 之间"],
+    ["minRrAggressive", "进取猎手盈亏比底线须在 1.0–3.0 之间"],
+  ] as const;
+  for (const [k, msg] of rrFields) {
+    const parsed = parseDecimal(s[k]);
+    if (!parsed.ok || parsed.value < 1.0 || parsed.value > 3.0) {
+      errs[k] = msg;
+    }
+  }
+
+  const maxLlm = Number(s.maxLlmCallsPerRun);
+  if (!Number.isInteger(maxLlm) || maxLlm < 4 || maxLlm > 15) {
+    errs.maxLlmCallsPerRun = "单轮大模型调用上限须在 4–15 次之间";
+  }
+
+  const maxSector = Number(s.maxPerSector);
+  if (!Number.isInteger(maxSector) || maxSector < 1 || maxSector > 3) {
+    errs.maxPerSector = "同一细分板块最多入选数须在 1–3 只之间";
+  }
+
+  const gap = parseDecimal(s.breakoutGapAbortPct);
+  if (
+    !gap.ok ||
+    !/^\d+(\.\d)?$/.test(gap.text) ||
+    gap.value < 1.0 ||
+    gap.value > 5.0
+  ) {
+    errs.breakoutGapAbortPct = "突破跳空放弃阈值须在 1.0%–5.0% 之间";
+  }
 
   return errs;
 }

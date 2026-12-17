@@ -133,23 +133,33 @@ it("温度冷启动", async () => {
   ).toEqual(["立即刷新行情", "手动重跑盘后选股"]);
 });
 
-it("红灯防守默认折叠", async () => {
+it("红灯防守展示轻仓试错横幅与精选卡片", async () => {
   await render(Home, {
     dashboard: {
       ...dashboard,
       temperature: { level: "RED", suggestedPosMin: 0, suggestedPosMax: 20 },
-      candidateEmptyReason: "MARKET_RED",
-      topCandidates: [{ tier: "TOP_PICK", name: "隐藏候选", id: 1, code: "600001" }],
+      candidateEmptyReason: null,
+      topCandidates: [
+        {
+          tier: "TOP_PICK",
+          stageStatus: "FINAL_SELECTED",
+          pickStyle: "LURK",
+          redTrialMode: true,
+          positionScalePct: 50,
+          name: "红灯防御标的",
+          id: 1,
+          code: "600001",
+          board: "MAIN",
+          sectorName: "电力",
+          suggestedShares: 1000,
+          suggestedAmount: "10000.00",
+        },
+      ],
     },
   });
-  expect(root.textContent).toContain(
-    "大盘处于防守期，已自动暂停新买点推荐，请专注现有持仓止损保护",
-  );
-  expect(root.textContent).not.toContain("隐藏候选");
-  root.querySelector<HTMLButtonElement>(".danger button")!.click();
-  await flush();
-  expect(root.textContent).toContain("隐藏候选");
-  expect(root.textContent).toContain("红灯防守参考 · 不触发盘中低吸推送");
+  expect(root.textContent).toContain("大盘处于红灯防守期");
+  expect(root.textContent).toContain("红灯防御标的");
+  expect(root.textContent).toContain("红灯防守 · 轻仓试错 / 等企稳");
 });
 
 it("漏斗冷启动", async () => {
@@ -158,9 +168,9 @@ it("漏斗冷启动", async () => {
     "screener/candidates": { items: [], total: 0, availableSectors: [] },
   });
   expect(root.textContent).toContain("尚未运行盘后选股");
-  expect(root.querySelector("button")?.textContent?.trim()).toBe(
-    "手动重跑盘后选股",
-  );
+  expect(
+    [...root.querySelectorAll("button")].map((b) => b.textContent?.trim()),
+  ).toContain("手动重跑选股");
 });
 
 it("弹窗预填计划与可改税费", async () => {
@@ -315,10 +325,8 @@ it("黄灯及无达标候选", async () => {
       candidateEmptyReason: "NO_QUALIFIED_STOCK",
     },
   });
-  expect(root.textContent).toContain(
-    "震荡期仅保留高安全垫回调低吸标的，建议总仓位不超 50%",
-  );
-  expect(root.textContent).toContain("今日无高胜算机会，建议观望");
+  expect(root.textContent).toContain("震荡期建议控制总仓位不超 50%");
+  expect(root.textContent).toContain("底线安全排雷后无合格可买主板标的，建议空仓观望");
 });
 
 it("建议仓位上限缺失时不提示超限", async () => {
@@ -335,7 +343,7 @@ it("建议仓位上限缺失时不提示超限", async () => {
   expect(root.textContent).not.toContain("仓位已超限");
 });
 
-it("红灯空候选展开", async () => {
+it("红灯空候选直接展示空态与防守横幅", async () => {
   await render(Home, {
     dashboard: {
       ...dashboard,
@@ -343,29 +351,72 @@ it("红灯空候选展开", async () => {
       candidateEmptyReason: "MARKET_RED",
     },
   });
-  root.querySelector<HTMLButtonElement>(".danger button")!.click();
-  await flush();
-  expect(root.textContent).toContain("红灯防守期已跳过新买点推荐");
+  expect(root.textContent).toContain("大盘处于红灯防守期");
+  expect(root.textContent).toContain("底线安全排雷后无合格可买主板标的，建议空仓观望");
 });
 
-it("按设置展示盈亏比并仅统计可见行", async () => {
+it("选股页默认展示终审精选卡片并可切换 35 强审评轨迹分页", async () => {
   await render(Screener, {
-    settings: { minRrRatio: "3.25" },
+    "screener/runs/latest": {
+      id: 1,
+      tradeDate: "2026-12-18",
+      status: "SUCCESS",
+      activeBoards: ["MAIN"],
+      n0Universe: 5300,
+      n1BoardSafe: 1320,
+      n2WideNet: 35,
+      n3Preliminary: 11,
+      n4FinalSelected: 1,
+      llmCallsUsed: 8,
+      llmDegraded: false,
+    },
     "screener/candidates": {
       items: [
-        { tier: "TOP_PICK", id: 1, code: "600001", name: "标的A" },
-        { tier: "NEAR_MISS", id: 2, code: "600002", name: "标的B" },
+        {
+          tier: "TOP_PICK",
+          stageStatus: "FINAL_SELECTED",
+          pickStyle: "LURK",
+          id: 1,
+          code: "600001",
+          name: "标的A",
+          board: "MAIN",
+          sectorName: "工业金属",
+          sTrack: 82,
+          sKronos: 84,
+          sAi: 88,
+          sFinal: 85.0,
+          rrRatio: "2.15",
+        },
+        {
+          tier: "NEAR_MISS",
+          stageStatus: "LOW_RR",
+          pickStyle: "BREAKOUT",
+          id: 2,
+          code: "600002",
+          name: "标的B",
+          board: "MAIN",
+          sectorName: "半导体",
+          sTrack: 76,
+          sKronos: 42,
+          sAi: null,
+          sFinal: 59.0,
+          rrRatio: "0.95",
+        },
       ],
       total: 51,
-      availableSectors: [],
+      availableSectors: ["工业金属", "半导体"],
     },
   });
-  expect(root.textContent).toContain("仅看盈亏比 ≥ 3.25");
-  expect(root.textContent).toContain("本页共 1 条");
-  expect(root.textContent).toContain("检索总数 51");
-  root.querySelector<HTMLElement>(".near-toggle .n-checkbox")!.click();
+  expect(root.textContent).toContain("标的A");
+  expect(root.textContent).not.toContain("标的B");
+  const wideTab = [...root.querySelectorAll<HTMLElement>(".n-tabs-tab")].find(
+    (el) => el.textContent?.includes("宽网 35 强"),
+  )!;
+  wideTab.click();
   await flush();
+  expect(root.textContent).toContain("标的B");
   expect(root.textContent).toContain("本页共 2 条");
+  expect(root.textContent).toContain("检索总数 51");
 });
 
 it.each([
@@ -466,7 +517,7 @@ it("模拟仓二次确认后才提交并刷新", async () => {
   tabEl.click();
   await flush();
   expect(root.textContent).toContain(
-    "10万模拟仓正在等待首个符合低吸与温度计条件的交易信号自动建仓",
+    "10万模拟仓正在等待首个符合 V3.0 双风格买点与温度计纪律的交易信号自动建仓",
   );
   const clickBtn = (label: string, scope: ParentNode = root) =>
     Array.from(scope.querySelectorAll<HTMLButtonElement>("button"))
@@ -474,17 +525,17 @@ it("模拟仓二次确认后才提交并刷新", async () => {
       .click();
 
   // 打开 NModal 二次确认并点击取消，不应提交 reset
-  clickBtn("重置 10 万模拟仓");
+  clickBtn("一键重置 10 万起点");
   await flush();
   expect(document.body.textContent).toContain(
-    "确定重置『10 万系统模拟仓』？清空历史模拟记录后将重新从 100,000 元起跑，不影响你的实盘账本。",
+    "确定重置「10 万系统模拟仓」？将清空旧模拟历史并以 100,000 元重新开启 V3.0 验钞周期，不影响实盘账本。",
   );
   clickBtn("取消", document.body);
   await flush();
   expect(fetch.mock.calls.some(([url]) => url.endsWith("/reset"))).toBe(false);
 
   // 再次打开并确认重置
-  clickBtn("重置 10 万模拟仓");
+  clickBtn("一键重置 10 万起点");
   await flush();
   clickBtn("确认重置", document.body);
   await flush();

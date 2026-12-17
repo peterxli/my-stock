@@ -14,13 +14,16 @@ import {
   type RadarSourceTestRequest,
   type RadarRssCreateRequest,
   type RadarRssUpdateRequest,
+  type StrategyStyle,
+  type TriggerFunnelRequest,
+  type V3EngineSettingsUpdateRequest,
 } from "./contract";
 
 export const errors: Record<string, string> = {
   VALIDATION_ERROR: "请核对输入内容",
   T1_INSUFFICIENT: "今日可卖股数不足",
   LOT_SIZE_INVALID: "股数不符合整手规则",
-  TASK_CONFLICT: "已有选股、雷达或回测任务运行中",
+  TASK_CONFLICT: "当前已有选股任务正在运行，请等待本轮完成后再操作",
   RATE_LIMITED: "操作过于频繁，请稍后再试",
   NOT_FOUND: "暂无对应记录",
   UPSTREAM_ERROR: "上游服务暂不可用",
@@ -31,6 +34,7 @@ export class Fault extends Error {
     public code: string,
     public fields: Record<string, string> = {},
     message = "",
+    public status = 0,
   ) {
     super(message || errors[code] || "请求失败，请稍后重试");
   }
@@ -81,7 +85,10 @@ export async function api<K extends keyof Operations>(
     const payload = await r.json();
     if (!r.ok || payload.code !== "OK") {
       const e = payload as ErrorResponse;
-      const sensitive = /Settings|^test|Path|Backup/i.test(key);
+      const sensitive =
+        /^(?:updateSettings|resetThresholdDefaults|test|checkNasPath|triggerBackup)/i.test(
+          key,
+        );
       throw new Fault(
         e.code,
         Object.fromEntries(
@@ -91,6 +98,7 @@ export async function api<K extends keyof Operations>(
           ]),
         ),
         sensitive ? "" : e.message,
+        r.status,
       );
     }
     if (key.startsWith("export"))
@@ -156,6 +164,23 @@ export const radarApi = {
   updateRssSource: (rssId: number, body: RadarRssUpdateRequest) =>
     api("updateRadarRssSource", { rssId, body }),
   deleteRssSource: (rssId: number) => api("deleteRadarRssSource", { rssId }),
+};
+
+// ===== V3.0 Two-Stage AI Investment Committee & Dual-Style Screener Helpers =====
+export const v3Api = {
+  switchStrategyStyle: (
+    strategyStyle: StrategyStyle,
+    recalculateNow = true,
+  ) =>
+    api("switchStrategyStyle", { body: { strategyStyle, recalculateNow } }),
+  triggerFunnelRun: (body?: TriggerFunnelRequest) =>
+    api("triggerFunnelRun", body ? { body } : undefined),
+  getSettings: () => api("getV3Settings"),
+  updateSettings: (body: V3EngineSettingsUpdateRequest) =>
+    api("updateV3Settings", { body }),
+  resetSettings: () => api("resetV3Settings", { body: { confirmed: true } }),
+  exportPaperTrades: (params?: Operations["exportPaperTrades"]["params"]) =>
+    api("exportPaperTrades", params),
 };
 
 export function resource<T>(load: () => Promise<T>) {
