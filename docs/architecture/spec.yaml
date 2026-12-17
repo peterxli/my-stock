@@ -88,6 +88,30 @@ coreInvariants:
   trailingStopProfit:
     activateCondition: "latestPrice >= avgCostInclFee * (1 + trailingActivatePct / 100)"
     triggerCondition: "trailingActivated AND latestPrice <= max(trailingHighPrice * (1 - trailingDrawdownPct / 100), stopLossPrice)"
+
+  priceAndMoneyPrecision:
+    revision: "DO-2026-0008 / OpenAPI v1.0.3"
+    stockPriceFields:
+      fields: [price, stopLossPrice, targetProfitPrice, customBuyLow, customBuyHigh, customStopLoss, customTargetPrice, avgCostInclFee, unitCostInclFee]
+      inputPattern: "^[0-9]{1,14}(?:\\.[0-9]{1,4})?$"
+      storedAndReturnedFormat: "Quantized to 0.0001 (ROUND_HALF_UP), trailing zeros trimmed only past 2 decimal places (2..4 decimals, preserving 5.5905 without truncation and keeping 10.00/9.90 backward compatible)"
+      errorMessages:
+        nonPositiveOrInvalid: "请填写大于 0 的成交价格（止损/止盈/自选价格对应提示大于 0 的有效价格）"
+        exceedsFourDecimals: "价格最多支持 4 位小数"
+    moneyFields:
+      fields: [totalCapital, totalFeeOverride, grossAmount, commission, transferFee, stampDuty, totalFee, realizedNetPnl]
+      inputPattern: "^[0-9]{1,14}(?:\\.[0-9]{1,2})?$"
+      storedAndReturnedFormat: "Strict 0.01 RMB fen precision (ROUND_HALF_UP)"
+      errorMessages:
+        exceedsTwoDecimals: "金额最多支持 2 位小数"
+    brokerCostIncludedToggle:
+      scope: "Frontend 5秒记一笔实盘 modal BUY mode only"
+      behavior: "Checkbox '按券商含费成本价录入（税费自动置 0，不重复计费）' default unchecked; when checked locks totalFeeOverride='0.00' (even if price/shares change) and disables manual fee editing; when unchecked restores automatic fee estimation/manual override."
+
+  kronosInferenceHygiene:
+    revision: "DO-2026-0007 / DO-2026-0008"
+    evalModeRequired: "kronos_runner MUST call tokenizer.eval() and model.eval() immediately after from_pretrained() so MPS scaled_dot_product_attention never receives non-zero dropout_p."
+    deviceSwitchCacheReset: "Before every device attempt (mps -> mps half-paths -> cpu), reset RotaryPositionalEmbedding plain attributes (seq_len_cached/cos_cached/sin_cached) across model & tokenizer modules so CPU fallback never mixes mps:0 and cpu tensors."
     stickyActivation: true
 
   timeStopLoss:
@@ -211,3 +235,17 @@ acceptanceCriteria:
     given: 配置资金、板块开关、API Key、钉钉 Secret 与 NAS 备份目录
     when: 重启服务、执行备份并模拟断开 NAS 目录再次备份
     then: 全部配置持久化且前端仅见前4后4掩码；本地与正常 NAS 均生成有效可恢复备份；NAS 断开时本地备份照常成功且产生 1 条 NAS 运维告警
+
+  - id: AC-16
+    prdRef: DO-2026-0008
+    title: 4位小数股票价格(5.5905)、拆分精准报错与含费成本价税费置0快捷开关
+    given: 用户在实盘记账弹窗（BUY 模式）、调整风险线或自选股自定义价位录入 1~4 位小数价格
+    when: 录入 price="5.5905"、shares=1000 并勾选「按券商含费成本价录入（税费自动置 0）」；或输入 5.59051 / 0 / -1 / totalFeeOverride="1.234"
+    then: 5.5905 买入成功且 trade.price=="5.5905"、totalFee=="0.00"、grossAmount=="5590.50"、avgCostInclFee=="5.5905"；超4位小数明确提示「价格最多支持 4 位小数」，<=0 提示大于 0 的价格，金额超2位提示「金额最多支持 2 位小数」；既有 AC-01~AC-15 算例分毫不差
+
+  - id: AC-17
+    prdRef: DO-2026-0007 / DO-2026-0008
+    title: Kronos eval评估态锁定与跨设备RoPE缓存清理（Apple M4 MPS 8日通道真机通过）
+    given: 本机缓存已有 NeoQuasar/Kronos-Tokenizer-base 与 Kronos-small 权重
+    when: 触发含自选股（如 600519）的盘后选股或模拟 MPS 失败降级 CPU 推理
+    then: tokenizer/model 处于 eval() 态无 MPS dropout 报错，真机 M4 MPS 产出 8 日有限正值 P20/P50/P80 通道（kronosDevice="mps"、kronosStatus="OK"）；MPS 异常降级 CPU 前清理 RoPE 设备缓存无跨设备张量冲突

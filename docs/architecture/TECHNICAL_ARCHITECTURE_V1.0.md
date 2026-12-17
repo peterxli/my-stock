@@ -367,3 +367,13 @@ PRD V1.2 业务层面与工程架构层面的待决项均已 **0 遗留关闭**�
 | **A1** | 第三方开源仓隔离方式 | **轻量隔离锁版本**：顶层 `.gitignore` 忽略 `Kronos/` 与 `Financial-API/` + `vendor.lock.json` 锁定精确版本号 + `MY_STOCK_VENDOR_ROOT` 环境变量只读加载（多 Agent Worktree 零冲突、零重复拷贝） |
 | **A2** | 内网监听端口与默认 AI 模型档位 | **内网端口 `0.0.0.0:8686`**（本机已实测空闲，仅局域网与 WireGuard 访问）+ **默认 `Kronos-small`**（速度与精度最均衡，配置中心支持随时切换 `Kronos-mini` / `Kronos-base`） |
 | **A3** | 前端 UI 技术栈与视觉风格 | **Vue 3 + TypeScript + Tailwind CSS + Naive UI + ECharts 5**；**清爽浅色金融作战台为主（支持切换深色主题）** + 严格 A 股「红涨绿跌」色板 + 电脑大屏与手机竖屏自适应布局 |
+
+---
+
+## 8. 增量演进与契约修订记录（DO-2026-0006 ~ DO-2026-0008）
+
+1. **DO-2026-0006（`v1.0.2-do-2026-0006`）**：新增隔离短生命周期 DuckDB 灌库子进程 `app.workers.parquet_ingest_runner`（独立 `1536MB` 配额 + 按年分块 `CHECKPOINT` + `.duckdb_tmp` 磁盘溢写），在不突破主进程 RSS `≤ 300 MB` 的前提下支持 10 年全量 1,045 万行 `daily_bars` 稳定落库；凌晨/盘前自动回退至最近已收盘交易日；Kronos 未来交易日外推与 2 年历史日历回填。
+2. **DO-2026-0007（`v1.0.3-do-2026-0007`）**：解除 `kronos_runner` 强制离线锁并适配 `huggingface_hub==0.33.1` 完整 `hf-mirror.com` URL 模板回退；`config.extract_json_object()` 兼容大模型 Markdown 代码块围栏且消除 $O(N^2)$ 退化；`llm_ok` 三态化消除重启启动态 `llmStatus` 误报 `DEGRADED_TEMPLATE`。
+3. **DO-2026-0008（OpenAPI `v1.0.3` / 目标 `v1.0.4-do-2026-0008`）**：
+   - **价格精度与精准校验契约**：全部股票价格类字段（`price`、`stopLossPrice`、`targetProfitPrice`、`customBuyLow/High/StopLoss/TargetPrice`、`avgCostInclFee`/`unitCostInclFee`）统一支持 1~4 位小数（`0.0001` 元精度，返回保留 2~4 位有效小数如 `5.5905`），金额/税费/盈亏维持 `0.01` 元精度并 100% 兼容 `AC-01`~`AC-15`；前后端拆分精准错误提示（「价格最多支持 4 位小数」vs「大于 0 的有效价格」vs「金额最多支持 2 位小数」）；前端「5 秒记一笔实盘」弹窗 `BUY` 模式新增「按券商含费成本价录入（税费自动置 0，不重复计费）」快捷勾选开关。
+   - **Kronos MPS 推理评估态与跨设备缓存治理**：`kronos_runner` 加载权重后强制调用 `tokenizer.eval()` 与 `model.eval()` 消除 PyTorch MPS `scaled_dot_product_attention` dropout 报错，且每次切换推理设备前重置 `RotaryPositionalEmbedding` 模块的 `seq_len_cached/cos_cached/sin_cached` 避免 `mps:0` 与 `cpu` 张量设备混用，同时在 `stderr` 输出脱敏异常摘要便于排障。

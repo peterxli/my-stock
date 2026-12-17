@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: 个人 A 股智能盯盘与波段决策平台 (my_stock) REST API
-  version: 1.0.2
+  version: 1.0.3
   description: |
     唯一事实来源（SSOT）。严格对齐 PRD V1.2 五大一级菜单：
     1. 今日作战台（Dashboard）
@@ -9,8 +9,10 @@ info:
     3. 盯盘警报与钉钉推送（Sentinel / Alerts）
     4. 双账本与历史回测（Portfolio / Paper Trading / Backtest）
     5. 系统配置中心（Settings / Health / Backup）
-    所有 JSON 字段统一 camelCase，金融价格/金额字符串严格十进制（2~3位小数）或数值，
-    外部密钥字段仅支持只写更新与前4后4脱敏预览（严禁明文回显）。
+    所有 JSON 字段统一 camelCase。精度与校验契约（v1.0.3 / DO-2026-0008）：
+    - 股票价格类字段（实盘成交价 price、止损价 stopLossPrice、止盈价 targetProfitPrice、自选自定义价位 customBuyLow/customBuyHigh/customStopLoss/customTargetPrice 及持仓含税成本均价 avgCostInclFee）支持 1~4 位小数（0.0001 元精度，格式 ^[0-9]{1,14}(?:\.[0-9]{1,4})?$，返回保留 2~4 位有效小数，绝不截断第 4 位小数）；
+    - 金额/税费/盈亏/本金类字段（totalCapital、totalFeeOverride、grossAmount、commission、transferFee、stampDuty、totalFee、realizedNetPnl）维持人民币「分」级 2 位小数精度（0.01 元，兼容既有 AC-01~AC-15 全部算例）；
+    - 外部密钥字段仅支持只写更新与前4后4脱敏预览（严禁明文回显）。
 servers:
   - url: /api/v1
     description: 同源内网托管路径（WireGuard / 局域网，默认端口 8686）
@@ -1164,7 +1166,9 @@ components:
         totalShares: { type: integer }
         sellableShares: { type: integer }
         frozenShares: { type: integer }
-        avgCostInclFee: { type: string }
+        avgCostInclFee:
+          type: string
+          description: 持仓含税成本均价（保留 2~4 位有效小数，完整兼容 4 位小数成本均价如 5.5905）
         latestPrice: { type: string, nullable: true }
         dayChangePct: { type: string, nullable: true }
         marketValue: { type: string }
@@ -1547,20 +1551,20 @@ components:
       required: [code]
       properties:
         code: { type: string, pattern: '^[0-9]{6}$' }
-        customBuyLow: { type: string, nullable: true }
-        customBuyHigh: { type: string, nullable: true }
-        customStopLoss: { type: string, nullable: true }
-        customTargetPrice: { type: string, nullable: true }
+        customBuyLow: { type: string, nullable: true, description: '低吸下限价格（大于0，最多4位小数）' }
+        customBuyHigh: { type: string, nullable: true, description: '低吸上限价格（大于0，最多4位小数）' }
+        customStopLoss: { type: string, nullable: true, description: '自定义止损价（大于0，最多4位小数）' }
+        customTargetPrice: { type: string, nullable: true, description: '自定义目标价（大于0，最多4位小数）' }
         intradayWatchEnabled: { type: boolean, default: true }
         notes: { type: string, maxLength: 200, default: '' }
 
     WatchlistUpdateRequest:
       type: object
       properties:
-        customBuyLow: { type: string, nullable: true }
-        customBuyHigh: { type: string, nullable: true }
-        customStopLoss: { type: string, nullable: true }
-        customTargetPrice: { type: string, nullable: true }
+        customBuyLow: { type: string, nullable: true, description: '低吸下限价格（大于0，最多4位小数）' }
+        customBuyHigh: { type: string, nullable: true, description: '低吸上限价格（大于0，最多4位小数）' }
+        customStopLoss: { type: string, nullable: true, description: '自定义止损价（大于0，最多4位小数）' }
+        customTargetPrice: { type: string, nullable: true, description: '自定义目标价（大于0，最多4位小数）' }
         intradayWatchEnabled: { type: boolean }
         notes: { type: string, maxLength: 200 }
 
@@ -1664,7 +1668,7 @@ components:
         board: { $ref: '#/components/schemas/BoardCode' }
         side: { $ref: '#/components/schemas/TradeSide' }
         tradeDate: { type: string, format: date }
-        price: { type: string }
+        price: { type: string, description: '成交单价（保留 2~4 位有效小数，如 5.5905）' }
         shares: { type: integer }
         grossAmount: { type: string }
         commission: { type: string }
@@ -1704,11 +1708,11 @@ components:
         side: { $ref: '#/components/schemas/TradeSide' }
         code: { type: string, pattern: '^[0-9]{6}$' }
         tradeDate: { type: string, format: date }
-        price: { type: string }
+        price: { type: string, description: '成交价格（大于0，支持1~4位小数如 5.5905；超4位报「价格最多支持 4 位小数」）' }
         shares: { type: integer, minimum: 1 }
-        totalFeeOverride: { type: string, nullable: true }
-        stopLossPrice: { type: string, nullable: true }
-        targetProfitPrice: { type: string, nullable: true }
+        totalFeeOverride: { type: string, nullable: true, description: '实付税费覆盖值（非负，最多2位小数；按券商含费成本价录入时前端传 "0.00"）' }
+        stopLossPrice: { type: string, nullable: true, description: '铁律止损价（大于0，支持1~4位小数）' }
+        targetProfitPrice: { type: string, nullable: true, description: '第一目标止盈价（大于0，支持1~4位小数）' }
         allowLowerStopLoss:
           type: boolean
           default: false
@@ -1732,8 +1736,8 @@ components:
     PositionDisciplineUpdateRequest:
       type: object
       properties:
-        stopLossPrice: { type: string }
-        targetProfitPrice: { type: string }
+        stopLossPrice: { type: string, description: '铁律止损价（大于0，支持1~4位小数）' }
+        targetProfitPrice: { type: string, description: '第一目标止盈价（大于0，支持1~4位小数）' }
         trailingEnabled: { type: boolean }
 
     FeePreviewRequest:
@@ -1741,7 +1745,7 @@ components:
       required: [side, price, shares]
       properties:
         side: { $ref: '#/components/schemas/TradeSide' }
-        price: { type: string }
+        price: { type: string, description: '成交价格（大于0，支持1~4位小数）' }
         shares: { type: integer, minimum: 1 }
 
     FeePreviewApiResponse:
@@ -1780,7 +1784,9 @@ components:
         name: { type: string }
         totalShares: { type: integer }
         buyDate: { type: string, format: date }
-        avgCostInclFee: { type: string }
+        avgCostInclFee:
+          type: string
+          description: 持仓含税成本均价（保留 2~4 位有效小数，完整兼容 4 位小数成本均价如 5.5905）
         latestPrice: { type: string, nullable: true }
         unrealizedPnlPct: { type: string, nullable: true }
         stopLossPrice: { type: string }
@@ -1828,7 +1834,7 @@ components:
         matchMode: { type: string, enum: [INTRADAY_LIVE, EOD_BACKFILL, LIMIT_DOWN_NEXT_OPEN] }
         triggerReason: { type: string }
         tradeDate: { type: string, format: date }
-        price: { type: string }
+        price: { type: string, description: '成交单价（保留 2~4 位有效小数，如 5.5905）' }
         shares: { type: integer }
         grossAmount: { type: string }
         totalFee: { type: string }
