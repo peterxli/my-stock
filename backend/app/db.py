@@ -215,11 +215,37 @@ def init_market(m):
     m.execute(OLAP[OLAP.index("\n") :])
 
 
+def _expand_v3(c):
+    for table in (
+        "paper_positions",
+        "paper_trades",
+        "backtest_trades",
+        "backtest_runs",
+    ):
+        columns = {
+            "pick_style": "TEXT NOT NULL DEFAULT 'LURK'",
+            "entry_temp_level": "TEXT NOT NULL DEFAULT 'GREEN'",
+        }
+        if table.endswith("_trades"):
+            columns["stop_loss_price"] = "TEXT"
+        if table == "backtest_runs":
+            columns = {
+                "strategy_style": "TEXT NOT NULL DEFAULT 'BALANCED'",
+                "style_stats_json": "TEXT NOT NULL DEFAULT '{}'",
+            }
+        existing = {r[1] for r in c.execute(f"pragma table_info({table})")}
+        for name, spec in columns.items():
+            if name not in existing:
+                c.execute(f"alter table {table} add column {name} {spec}")
+    c.execute("insert or ignore into v3_engine_settings(id) values(1)")
+
+
 def init():
     with db() as c:
         c.executescript(SQL)
         _migrate_alert_logs_if_needed(c)
     with db(True) as c:
+        _expand_v3(c)
         _seed_radar_source_health(c)
     with market() as m:
         init_market(m)
@@ -271,6 +297,12 @@ def dto(r):
             "capital_insufficient",
             "removed_from_today",
             "llm_degraded",
+            "red_trial_mode",
+            "in_wide_net",
+            "passed_preliminary",
+            "catalyst_matched",
+            "notice_missing",
+            "ai_veto",
         )
         else v
         for k, v in r.items()

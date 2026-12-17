@@ -318,7 +318,7 @@ def llm(s, prompt):
             json=payload,
             timeout=timeout,
         )
-        if r.status_code == 404 and not base.endswith("/v1"):
+        if r.status_code == 404 and not base.endswith("/v1") and not s.get("committee"):
             r = httpx.post(
                 base + "/v1/chat/completions",
                 headers=headers,

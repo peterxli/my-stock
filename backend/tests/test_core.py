@@ -191,10 +191,10 @@ def test_ac05(client, storage, monkeypatch):
     result = client.get(API + "/screener/runs/latest").json()["data"]
     assert result["status"] == "SUCCESS", result
     assert result["n4FinalTop"] == 1
-    assert calls == [20]
+    assert calls == [20, 20, 20]
     detail = client.get(API + "/stocks/" + CODE + "/detail?bars=60").json()["data"]
     assert len(detail["bars"]) == 60 and detail["bars"][0]["ma60"] == 10
-    assert len(detail["l1Checks"]) == 6 and detail["summarySource"] == "RULE_TEMPLATE"
+    assert len(detail["l1Checks"]) == 9 and detail["summarySource"] == "RULE_TEMPLATE"
     assert len(detail["kronosPoints"]) == 8
     point = detail["kronosPoints"][0]
     assert (
@@ -412,14 +412,14 @@ def test_settings(client, storage, caplog):
 
 
 def test_contract(client):
-    assert main.contract["info"]["version"] == "2.0.0"
+    assert main.contract["info"]["version"] == "3.0.0"
     paths = {
         (r.path, r.operation_id) for r in main.app.routes if r.path.startswith(API)
     }
     assert (
-        len(main.schemas) == 134
-        and len(main.contract["paths"]) == 62
-        and len(paths) == 70
+        len(main.schemas) == 148
+        and len(main.contract["paths"]) == 66
+        and len(paths) == 75
     )
     for path, ops in main.contract["paths"].items():
         for method, op in ops.items():
@@ -450,7 +450,7 @@ def test_db(storage):
             c.execute(
                 "select count(*) from sqlite_master where type='table' and name not like 'sqlite_%'"
             ).fetchone()[0]
-            == 32
+            == 36
         )
     with db.market() as m:
         assert len(m.execute("show tables").fetchall()) == 9
@@ -582,7 +582,12 @@ def test_every_operation(client, monkeypatch, storage):
     call("setDailyMute", dict(muted=True))
     for op in ["resendAlert", "listAlerts", "exportAlerts"]:
         call(op)
-    assert len(calls) == 45
+    call("getV3Settings")
+    call("updateV3Settings", {"quotaGreen": 6})
+    call("resetV3Settings", {"confirmed": True})
+    call("switchStrategyStyle", {"strategyStyle": "BALANCED"})
+    call("exportPaperTrades")
+    assert len(calls) == 50
 
 
 def test_worker_fallback(storage, monkeypatch):
@@ -768,8 +773,8 @@ def test_eod_public_inputs_and_rr(storage, monkeypatch):
         )
     for target, tier in [
         ("11.60", "TOP_PICK"),
-        ("11.20", "NEAR_MISS"),
-        ("11.39664", "NEAR_MISS"),
+        ("11.20", "TOP_PICK"),
+        ("11.39664", "TOP_PICK"),
     ]:
 
         def predict(stocks, model, target=target):
@@ -803,7 +808,10 @@ def test_eod_public_inputs_and_rr(storage, monkeypatch):
             assert result["sector_name"] == "食品" and result["tier"] == tier, result
             if target == "11.39664":
                 assert funnel.raw_rr(D(10), D("9.30"), D(target)) == D("1.9952")
-                assert result["rr_ratio"] == "2.00" and report["n3_after_kronos"] == 0
+                assert (
+                    D(result["rr_ratio"]) >= D("1.20")
+                    and report["n3_after_kronos"] == 1
+                )
             assert report["n4_final_top"] == int(tier == "TOP_PICK")
 
 

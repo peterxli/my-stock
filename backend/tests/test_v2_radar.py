@@ -1403,8 +1403,8 @@ def test_openapi_v2_all_70_routes_and_25_radar_schema_validation(client, monkeyp
         for path, ops in main.contract["paths"].items()
         for method, op in ops.items()
     }
-    assert len(main.contract["paths"]) == 62
-    assert len(expected) == 70
+    assert len(main.contract["paths"]) == 66
+    assert len(expected) == 75
     assert expected == registered
 
     # 2. Schema-validate EVERY ONE of the 25 new V2.0 Radar operations against openapi.yaml

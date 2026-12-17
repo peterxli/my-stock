@@ -207,7 +207,8 @@ def wait(client, i):
     pytest.fail("回测超时")
 
 
-def test_year(client):
+def test_year(client, monkeypatch):
+    monkeypatch.setattr(config, "llm", lambda *a: pytest.fail("FAST模式禁止外部LLM"))
     history()
     body = dict(mode="FAST_DISCIPLINE", startDate="2025-12-16", endDate="2026-12-15")
     i = client.post(API + "/backtests", json=body).json()["data"]["id"]
@@ -217,11 +218,11 @@ def test_year(client):
         funnel.begin({})
     assert err.value.status == 409
     result = wait(client, i)
-    assert result["status"] == "SUCCESS" and result["totalTrades"] == 21
+    assert result["status"] == "SUCCESS" and result["totalTrades"] == 25
     assert result["progressPct"] == 100 and result["estimatedRemainSec"] == 0
     assert result["winRatePct"] == "100.0" and result["profitLossRatio"] is None
     assert (
-        result["totalReturnPct"] == "11.20"
+        result["totalReturnPct"] == "9.41"
         and result["annualReturnPct"] == result["totalReturnPct"]
     )
     assert (
@@ -231,8 +232,12 @@ def test_year(client):
     path = API + f"/backtests/{i}/trades"
     detail = client.get(path + "?pnlFilter=PROFIT&pageSize=200").json()["data"]
     assert detail["total"] == result["totalTrades"]
-    assert detail["items"][0]["totalFee"] == "30.41"
-    assert detail["items"][0]["netPnl"] == "529.59"
+    assert result["styleStats"]["lurk"]["closedTrades"] == 25
+    assert result["styleStats"]["breakout"]["closedTrades"] == 0
+    assert detail["items"][0]["stopLossPrice"] == "9.85"
+    assert detail["items"][0]["pickStyle"] == "LURK"
+    assert detail["items"][0]["totalFee"] == "30.36"
+    assert detail["items"][0]["netPnl"] == "404.64"
     assert all(
         t["buyDate"] < t["sellDate"] and D(t["totalFee"]) > 0 for t in detail["items"]
     )
@@ -291,7 +296,8 @@ def test_ai_cache_asof(client, monkeypatch):
         )
         assert backtest.signals(m, day, s, True, {}) == baseline
         m.execute("update stock_fundamental_risks set updated_at='2026-12-15'")
-        assert backtest.signals(m, day, s, True, {}) == baseline
+        # A future-only snapshot cannot establish eligibility as of the signal date.
+        assert not backtest.signals(m, day, s, True, {})
     r = client.post(
         API + "/backtests",
         json=body | dict(startDate="2020-01-01", endDate="2020-04-04"),
@@ -534,7 +540,9 @@ def test_asof_cache_key_and_rr(storage, monkeypatch):
     with db.market() as m, db.db() as c:
         s = db.settings(c)
         order = backtest.signals(m, day, s, False, {})[0]
-        boundary = D(order["target_profit_price"])
+        boundary = D(order["buy_price"]) + (
+            D(order["buy_price"]) - D(order["stop_loss_price"])
+        ) * D("1.20")
         calls = []
 
         def model(stocks, tier):
@@ -546,7 +554,7 @@ def test_asof_cache_key_and_rr(storage, monkeypatch):
                     paths=10,
                     ms=1,
                     points=[dict(lowerBand=1)],
-                    target=boundary - D(".0001"),
+                    target=boundary - D(".01"),
                 )
             }
 

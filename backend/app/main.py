@@ -27,6 +27,7 @@ from . import (
     paper,
     radar,
     sentinel,
+    v3_engine,
     views,
 )
 from . import db as db_mod
@@ -279,6 +280,10 @@ def dispatch(op, q, r, method):
         return sentinel.deliver(q["alertId"])
     code = q.get("code")
     with db(method != "get" and not op.startswith(("test", "check", "control"))) as c:
+        if op in ("getV3Settings", "updateV3Settings", "resetV3Settings"):
+            return v3_engine.save(c, r, op == "resetV3Settings")
+        if op == "switchStrategyStyle":
+            return views.switch(c, r)
         if op == "getSettings":
             return config.public(c)
         if op == "updateSettings":
@@ -311,14 +316,22 @@ def dispatch(op, q, r, method):
         if op == "getLatestFunnelRun":
             return funnel.latest(c)
         if op == "toggleCandidateWatch":
-            update(c, "funnel_candidates", r, "id=?", q["candidateId"])
-            return dto(
-                require(
-                    one(
-                        c,
-                        "select * from funnel_candidates where id=?",
-                        q["candidateId"],
-                    )
+            controls = {
+                k: v
+                for k, v in r.items()
+                if k in ("intraday_watch_enabled", "removed_from_today")
+            }
+            update(c, "funnel_candidates", controls, "id=?", q["candidateId"])
+            e = require(
+                one(c, "select * from funnel_candidates where id=?", q["candidateId"])
+            )
+            return views.candidate(
+                e
+                | one(
+                    c,
+                    "select * from v3_candidate_profiles where run_id=? and code=?",
+                    e["run_id"],
+                    e["code"],
                 )
             )
         if op == "getStockL1Check":
@@ -441,7 +454,9 @@ def validate(schema, v, key):
         or schema.get("type") == "integer"
         and type(v) is not int
     ):
-        raise Error(key, "字段类型、格式或取值范围错误")
+        raise Error(
+            key, v3_engine.VALIDATION_MESSAGES.get(key, "字段类型、格式或取值范围错误")
+        )
 
 
 def route(method, definition):

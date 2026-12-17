@@ -8,6 +8,7 @@ from datetime import date
 from itertools import batched
 
 from . import funnel, ledger, paper, predict
+from . import v3_engine as v3
 from .adapters import ths
 from .db import (
     D,
@@ -31,7 +32,10 @@ from .db import (
 def view(r):
     result = dto(r)
     result["estimatedRemainSec"] = result.pop("estimatedRemainS")
-    return result | dict(equityCurve=json.loads(r["equity_curve_json"]))
+    return result | dict(
+        styleStats=json.loads(r["style_stats_json"]) or paper.style_stats([]),
+        equityCurve=json.loads(r["equity_curve_json"]),
+    )
 
 
 def start(r):
@@ -56,7 +60,20 @@ def start(r):
     i = None
     try:
         with db(True) as c:
-            s = settings(c)
+            s = settings(c) | v3.read(c)
+            s.update(
+                {
+                    k: r[k]
+                    for k in (
+                        "strategy_style",
+                        "stop_corridor_min_pct",
+                        "stop_corridor_max_pct",
+                    )
+                    if k in r
+                }
+            )
+            v3.validate(s)
+            s["kronos_pred_days"] = 8
             s.update(
                 total_capital=r.get("initial_capital", "100000.00"),
                 default_stop_loss_pct=r.get("stop_loss_pct", "7.00"),
@@ -74,6 +91,7 @@ def start(r):
                 "backtest_runs",
                 dict(
                     mode=r["mode"],
+                    strategy_style=s["strategy_style"],
                     start_date=r["start_date"],
                     end_date=r["end_date"],
                     status="RUNNING",
@@ -150,14 +168,17 @@ def forecasts(m, day, s, signals):
         for e, b in signals:
             row = one(
                 c,
-                "select median_target_price from kronos_predictions where code=? and as_of_date=? and model_tier=? and pred_days=?",
+                "select points_json,median_target_price from kronos_predictions where code=? and as_of_date=? and model_tier=? and pred_days=?",
                 e["code"],
                 day,
                 tier,
                 n,
             )
             if row:
-                targets[e["code"]] = D(row["median_target_price"])
+                targets[e["code"]] = dict(
+                    points=json.loads(row["points_json"]),
+                    target=row["median_target_price"],
+                )
             elif len(b) >= 120:
                 missing.append((e, b))
     if missing:
@@ -182,9 +203,9 @@ def forecasts(m, day, s, signals):
         for e, _ in missing:
             pred = predicted.get(e["code"], {})
             if pred.get("status") != "OK":
-                raise RuntimeError("模型不可用")
+                continue
             funnel.cache_prediction(e, day, s, pred)
-            targets[e["code"]] = D(str(pred["target"]))
+            targets[e["code"]] = pred
     return targets
 
 
@@ -193,14 +214,20 @@ def candidates(m, day, s, sectors, held, ai):
     # dim_stocks, stock_fundamental_risks, and sector_constituents are single-row snapshots.
     universe = rows(
         m,
-        """select d.*, f.* exclude(thscode,updated_at)
+        """select d.*, f.* exclude(thscode),f.updated_at as risk_date
         from dim_stocks d join stock_fundamental_risks f using(thscode)
         where (d.list_date is null or d.list_date<=?)
-        and d.thscode in (select unnest(?::varchar[])) order by code""",
+        order by code""",
         day,
-        list(sectors),
     )
-    universe.sort(key=lambda e: sectors[e["thscode"]][1], reverse=True)
+    for e in universe:
+        if str(e["risk_date"]) > day:
+            history = ths.risk_history(e)
+            previous = max((d for d in history if d <= day), default=None)
+            e["latest_net_profit"], e["has_loss_warning"], e["has_regulatory_risk"] = (
+                history.get(previous, [None, True, True])
+            )
+    universe.sort(key=lambda e: sectors.get(e["thscode"], ("", 0))[1], reverse=True)
     eligible = [
         e
         for e in universe
@@ -238,7 +265,7 @@ def candidates(m, day, s, sectors, held, ai):
         for e in batch:
             th = e["thscode"]
             bars = history[th]
-            if len(bars) < 60 or str(bars[-1]["date"]) != day:
+            if len(bars) < 20 or str(bars[-1]["date"]) != day or bars[-1]["close"] <= 0:
                 continue
             e.update(
                 cnt=len(bars),
@@ -248,42 +275,82 @@ def candidates(m, day, s, sectors, held, ai):
             if not all(t["passed"] for t in funnel.checks(e, s, day)):
                 continue
             bars = funnel.indicators(bars, actions[th], True)
-            if funnel.pattern(bars, e["board"]) in ("PULLBACK", "BREAKOUT"):
-                yield e, bars
+            yield e, bars
 
 
 def signals(m, day, s, ai, held):
-    sectors = ths.leaders(m, day, set())
-    if not sectors:
-        return []
+    with db() as c:
+        s = v3.read(c) | s
+        calendars, crowd, catalysts = v3.context(c, day, True)
+    sectors = {}
+    leaders = ths.leaders(m, day, set())
+    for th, sec in m.execute(
+        "select thscode,sector_name from sector_constituents where updated_at<=? order by sector_name",
+        [day],
+    ).fetchall():
+        sectors.setdefault(th, (sec, 0))
+        if th in leaders and leaders[th][0] == sec:
+            sectors[th] = leaders[th]
+    rs = v3.benchmark_return(m, day)
     selected = []
-    for pair in candidates(m, day, s, sectors, held, ai):
-        selected.append(pair)
-        if len(selected) == 25:
-            break
-    targets = forecasts(m, day, s, selected) if ai else {}
-    orders = []
-    for e, _ in selected:
-        close = D(str(e["latest"]))
-        mid = D(money((D(money(close * D(".98"))) + close) / 2))
-        stop = D(money(mid * (1 - D(s["default_stop_loss_pct"]) / 100)))
-        threshold = D(s["min_rr_ratio"])
-        target = targets.get(e["code"]) if ai else mid + (mid - stop) * threshold
-        if not target or (funnel.raw_rr(mid, stop, target) or 0) < threshold:
+    for e, b in candidates(m, day, s, sectors, held, ai):
+        cal = calendars.get(e["code"], {})
+        if not all(t["passed"] for t in v3.barriers(e["board"], b, cal, day)):
             continue
-        orders.append(
-            dict(
-                code=e["code"],
-                thscode=e["thscode"],
-                name=e["name"],
-                board=e["board"],
-                buy_price=money(mid),
-                stop_loss_price=money(stop),
-                target_profit_price=money(target),
-                latest_price=money(close),
+        sector, momentum = sectors.get(e["thscode"], ("", 0))
+        e.update(
+            v3.scores(
+                b,
+                cal,
+                momentum,
+                crowd.get(sector, "NEW_CONCEPT"),
+                catalysts.get(sector, (0, "")),
+                rs,
             )
         )
-    return orders
+        e.update(
+            sector_name=sector,
+            latest_close=money(e["latest"]),
+            history=b,
+            in_wide_net=True,
+            passed_preliminary=True,
+        )
+        selected.append(e)
+        # Bound retained bar histories to the leaders on both tracks.
+        if len(selected) >= 4 * s["wide_net_size"]:
+            leaders_by_code = {
+                x["code"]: x
+                for key in ("s_lurk", "s_break")
+                for x in sorted(selected, key=lambda row: (-row[key], row["code"]))[
+                    : s["wide_net_size"]
+                ]
+            }
+            selected = list(leaders_by_code.values())
+    selected = v3.wide(selected, s)
+    predictions = (
+        forecasts(m, day, s, [(e, e["history"]) for e in selected]) if ai else {}
+    )
+    for e in selected:
+        v3.price(e, e.pop("history"), predictions.get(e["code"], {}), s)
+    level = s.get("entry_temp_level", "GREEN")
+    top = v3.finalize(selected, s, level, True)
+    return [
+        dict(
+            code=e["code"],
+            thscode=e["thscode"],
+            name=e["name"],
+            board=e["board"],
+            buy_price=e["buy_mid"],
+            buy_high=e["buy_high"],
+            stop_loss_price=e["stop_loss_price"],
+            target_profit_price=e["target_price"],
+            latest_price=e["latest_close"],
+            pick_style=e["final_style"],
+            entry_temp_level=level,
+            position_scale_pct=e["position_scale_pct"],
+        )
+        for e in top
+    ]
 
 
 def gate(m, day, s):
@@ -295,6 +362,7 @@ def gate(m, day, s):
             day,
         )
     if snapshot:
+        s["entry_temp_level"] = snapshot["level"]
         return 0 if snapshot["level"] == "RED" else snapshot["suggested_pos_max"]
     count = m.execute(
         """with b as (select thscode,trade_date,close,lag(close) over(partition by thscode order by trade_date) prev from daily_bars where trade_date between ?::date-10 and ?)
@@ -303,8 +371,10 @@ def gate(m, day, s):
     ).fetchone()[0]
     temp = funnel.closing(m, s, day, (0, count))
     if not temp:
+        s["entry_temp_level"] = None
         return 0
     level, _, limit = funnel.temperature(s, temp)
+    s["entry_temp_level"] = level
     return 0 if level == "RED" else limit
 
 
@@ -401,7 +471,21 @@ def replay(m, i, r, s):
             low = D(str(b["low"]))
             if low > price or low >= up or not down <= price <= up:
                 continue
-            if fill := paper.order(s, cash, room, price):
+            if D(str(b["high"])) < price or (
+                p["pick_style"] == "BREAKOUT"
+                and D(str(b["open"]))
+                > D(
+                    money(D(p["buy_high"]) * (1 + D(s["breakout_gap_abort_pct"]) / 100))
+                )
+            ):
+                continue
+            single = (
+                initial
+                * D(s["max_single_position_pct"])
+                * p["position_scale_pct"]
+                / 10000
+            )
+            if fill := paper.order(s, cash, min(room, single), price):
                 basis = D(fill["total_cost_basis"])
                 cash -= basis
                 room -= price * fill["total_shares"]
@@ -437,6 +521,9 @@ def replay(m, i, r, s):
                         code=p["code"],
                         name=p["name"],
                         buy_date=p["buy_date"],
+                        pick_style=p["pick_style"],
+                        entry_temp_level=p["entry_temp_level"],
+                        stop_loss_price=p["stop_loss_price"],
                         buy_price=p["buy_price"],
                         sell_date=day,
                         sell_price=money(price),
@@ -467,7 +554,10 @@ def replay(m, i, r, s):
             )
         )
         if index < len(dates):
+            s["entry_temp_level"] = "GREEN"
             cap = gate(m, day, s) if r.get("enable_temperature_gate", True) else 100
+            if s["entry_temp_level"] == "RED" and r.get("enable_red_trial", True):
+                cap = 20
             pending = (
                 signals(m, day, s, r["mode"] == "FULL_KRONOS_AI", held) if cap else []
             )
@@ -492,6 +582,7 @@ def replay(m, i, r, s):
         point["drawdownPct"] = float(money(draw))
     result = dict(
         total_trades=len(trades),
+        style_stats_json=dumps(paper.style_stats(trades)),
         equity_curve_json=dumps(curve),
         **paper.statistics([D(t["net_pnl"]) for t in trades]),
     )

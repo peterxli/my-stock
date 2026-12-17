@@ -38,37 +38,79 @@ def _max_bytes():
 def run(stocks, tier, paths=None):
     if not stocks:
         return {}
+    results = {}
     try:
-        timeout_sec = _timeout_sec()
-        max_bytes = _max_bytes()
+        deadline = min(
+            time.monotonic() + _timeout_sec(), stocks[0].get("deadline", float("inf"))
+        )
         req = dict(
             stocks=stocks,
             tier=tier,
             paths=paths or int(os.getenv("MY_STOCK_KRONOS_PATHS", "10")),
             vendor=str(resolve("Kronos")),
         )
-        with tempfile.TemporaryFile() as src, tempfile.TemporaryFile() as dest:
-            src.write(dumps(req).encode())
-            src.seek(0)
-            with subprocess.Popen(
-                [sys.executable, "-B", "-m", "app.workers.kronos_runner"],
-                stdin=src,
-                stdout=dest,
-                stderr=subprocess.DEVNULL,
-            ) as child:
-                monitor = psutil.Process(child.pid)
-                deadline = time.monotonic() + timeout_sec
-                while child.poll() is None:
-                    try:
-                        rss = monitor.memory_info().rss
-                    except psutil.NoSuchProcess:
-                        break
-                    if time.monotonic() > deadline or rss > max_bytes:
-                        child.kill()
-                        return {}
-                    time.sleep(0.05)
-            dest.seek(0)
-            r = json.load(dest)
-            return r["results"] if r["peakBytes"] <= max_bytes else {}
+        while req["stocks"] and time.monotonic() < deadline:
+            stalled = _batch(
+                req, results, deadline, min(_max_bytes(), DEFAULT_MAX_BYTES)
+            )
+            if stalled is None:
+                break
+            # A blocked native device call can delay Python's signal handler.
+            # Resume the remaining batch in a fresh worker, never retry the stalled code.
+            results[stalled] = {"status": "UNAVAILABLE"}
+            req["stocks"] = [x for x in req["stocks"] if x["code"] not in results]
     except Exception:
-        return {}
+        pass
+    return results
+
+
+def _batch(req, results, deadline, max_bytes):
+    with (
+        tempfile.TemporaryFile() as src,
+        tempfile.TemporaryFile() as dest,
+        tempfile.TemporaryFile() as progress,
+    ):
+        src.write(dumps(req | dict(progress_fd=progress.fileno())).encode())
+        src.seek(0)
+        with subprocess.Popen(
+            [sys.executable, "-B", "-m", "app.workers.kronos_runner"],
+            stdin=src,
+            stdout=dest,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(progress.fileno(),),
+        ) as child:
+            monitor = psutil.Process(child.pid)
+            offset = 0
+            active = None
+            while child.poll() is None:
+                try:
+                    rss = monitor.memory_info().rss
+                except psutil.NoSuchProcess:
+                    break
+                if time.monotonic() > deadline or rss > max_bytes:
+                    child.kill()
+                    return None
+                for line in os.pread(progress.fileno(), 1024 * 1024, offset).splitlines(
+                    keepends=True
+                ):
+                    if not line.endswith(b"\n"):
+                        break
+                    offset += len(line)
+                    code, started, result = json.loads(line)
+                    if result is None:
+                        active = (code, started)
+                    else:
+                        results[code] = result
+                        active = None
+                if active and time.monotonic() - active[1] > 15:
+                    child.kill()
+                    return active[0]
+                time.sleep(0.05)
+        dest.seek(0)
+        response = json.load(dest)
+        if response["peakBytes"] <= max_bytes:
+            results.update(response["results"])
+        else:
+            for stock in req["stocks"]:
+                results.pop(stock["code"], None)
+        return None

@@ -72,17 +72,23 @@ def watch(c, paper=False):
     allowed = ledger_boards(settings(c))
     candidates = rows(
         c,
-        """select f.* from funnel_candidates f left join watchlist_items w on w.code=f.code
- where run_id=(select max(id) from funnel_runs where status in ('SUCCESS','PARTIAL'))
+        """select f.*,p.final_style pick_style,p.red_trial_mode,p.position_scale_pct,case when p.run_id is not null then r.temperature_level end entry_temp_level,p.stage_status,p.s_final,p.ai_core_logic from funnel_candidates f join funnel_runs r on f.run_id=r.id left join v3_candidate_profiles p on p.code=f.code and p.run_id=f.run_id left join watchlist_items w on w.code=f.code
+ where f.run_id=(select max(id) from funnel_runs where status in ('SUCCESS','PARTIAL'))
  and tier='TOP_PICK' and f.intraday_watch_enabled and not removed_from_today and board_allowed and (? or not capital_insufficient)
- and (source='SYSTEM' or w.intraday_watch_enabled)""",
+ and (source='SYSTEM' or w.intraday_watch_enabled) order by p.s_final desc,p.s_track desc""",
         paper,
     )
 
     return [
         v
         for v in candidates
-        if v["board"] in allowed and v["trade_date"] in (str(previous), today())
+        if v["board"] in allowed
+        and v["trade_date"] in (str(previous), today())
+        and (
+            not v["stage_status"]
+            or v["stage_status"] == "FINAL_SELECTED"
+            and (not paper or v["trade_date"] == str(previous))
+        )
     ]
 
 
@@ -511,12 +517,44 @@ def brief(k, label):
     with db() as c:
         overview = ledger.overview(c)
         level = funnel.snapshot(c).get("level")
-        names = "、".join(w["name"] for w in watch(c))
+        picks = watch(c, paper=True) if k == "premarket" else watch(c)
+        names = "、".join(w["name"] for w in picks)
+        run = funnel.latest(c) or {}
+        url = settings(c)["intranet_base_url"].rstrip("/") + "/selector"
         count = c.execute(
             "select count(*) from alert_logs where trade_date=?", (today(),)
         ).fetchone()[0]
         radar_appendix = radar.brief_radar_appendix(c, k)
     plan = "休战防守" if level == "RED" else names or "暂无达标股，建议观望"
+    if k in ("plan", "premarket") and run.get("activeStyle"):
+        style = {
+            "BALANCED": "均衡波段",
+            "CONSERVATIVE": "保守稳健",
+            "AGGRESSIVE": "进取猎手",
+        }[run["activeStyle"]]
+        lamp = {"GREEN": "绿灯·进攻", "YELLOW": "黄灯·震荡", "RED": "红灯·防守"}.get(
+            level, "温度暂缺"
+        )
+        lines = [
+            f"【{today()} 观澜 V3.0 {label}】",
+            f"大盘温度计：{lamp} | 作战风格：{style} | 精选 {len(picks)} 只",
+        ]
+        if level == "RED":
+            lines.append("红灯防守期，单票仓位已折算，仅轻仓试错，切忌重仓追高")
+        if run.get("llmDegraded"):
+            lines.append("大模型暂未连通，量化与模型降级评分")
+        for i, w in enumerate(picks, 1):
+            kind = "低位潜伏" if w["pick_style"] == "LURK" else "强势突破确认"
+            lines.extend(
+                [
+                    f"{i}. [{kind}] {w['name']}（{w['code']}）· 综合 {w['s_final']} 分",
+                    f"- 建议区间 {w['buy_low']}~{w['buy_high']} 元，建议买 {w['suggested_shares']} 股（约 {w['suggested_amount']} 元）",
+                    f"- 动态支撑止损 {w['stop_loss_price']} 元（-{w['stop_loss_pct']}%），目标 {w['target_price']} 元，动态盈亏比 {w['rr_ratio']}",
+                    f"- AI 逻辑：{w['plain_why_focus']}；{w['plain_risk_tips']}",
+                ]
+            )
+        lines.append(f"[查看完整审评轨迹与记账]({url})")
+        plan = "\n\n".join(lines)
     emit(
         "BRIEF_" + k.upper(),
         label,

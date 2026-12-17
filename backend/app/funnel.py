@@ -3,12 +3,12 @@ import logging
 import threading
 import time
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from itertools import batched
 
-from . import config, ledger, predict
+from . import config, predict
 from . import db as db_mod
+from . import v3_engine as v3
 from .adapters import ths
 from .db import (
     TZ,
@@ -220,9 +220,14 @@ def universe(m, day, code=None):
 def checks(r, s, day):
     listing = r["list_date"]
     tests = [
-        ("board_allowed", "板块权限", r["board"] in boards(s)),
         (
-            "is_st_or_delisting",
+            "board_allowed",
+            "板块权限",
+            r["board"] in boards(s)
+            and (r["board"] != "MAIN" or r["code"].startswith(("60", "00"))),
+        ),
+        (
+            "not_st_or_delisting",
             "非 ST 或退市",
             not (
                 r["is_st"]
@@ -287,7 +292,7 @@ def bars(m, code, day, n=120, adjust=False):
     return indicators(data, actions)[-n:]
 
 
-def _batch_bars(m, thscodes, day, n=120):
+def _batch_bars(m, thscodes, day, n=120, latest_only=False):
     unique = list(dict.fromkeys(thscodes))
     if not unique:
         return {}
@@ -332,7 +337,7 @@ def _batch_bars(m, thscodes, day, n=120):
                 rel_actions = [
                     a for a in actions.get(code, []) if a["ex_date"] >= first_date
                 ]
-                result[code] = indicators(seq, rel_actions)[-n:]
+                result[code] = indicators(seq, rel_actions, latest_only)[-n:]
     return result
 
 
@@ -421,6 +426,12 @@ def assess(c, code, run=None):
             json.loads(stored["rules"])
             if stored
             else checks(universe(m, day, code)[0], settings(c), day)
+            + v3.barriers(
+                r["board"],
+                bars(m, r["thscode"], day, 6, True),
+                one(c, "select * from radar_stock_calendars where code=?", code),
+                day,
+            )
         )
     return r | dict(rules=rules, overallPassed=all(i["passed"] for i in rules))
 
@@ -432,7 +443,8 @@ def run_view(r):
 
 
 def latest(c):
-    return run_view(one(c, "select * from funnel_runs order by id desc"))
+    r = one(c, "select * from funnel_runs order by id desc")
+    return run_view(r | one(c, "select * from v3_run_meta where run_id=?", r.get("id")))
 
 
 def begin(r, trigger="MANUAL"):
@@ -455,6 +467,17 @@ def begin(r, trigger="MANUAL"):
                     active_boards_json=dumps(boards(settings(c))),
                     started_at=stamp(),
                     kronos_device="skipped",
+                ),
+            )
+            run = latest(c)
+            opts = v3.read(c)
+            insert(
+                c,
+                "v3_run_meta",
+                dict(
+                    run_id=run["id"],
+                    active_style=r.get("strategy_style", opts["strategy_style"]),
+                    llm_calls_budget=opts["max_llm_calls_per_run"],
                 ),
             )
             return latest(c)
@@ -507,10 +530,18 @@ def execute(run, sync=True, explicit_date=True):
 
 
 def screen(i, day, sync, explicit_date=True):
+    deadline = time.monotonic() + 295
+    with ths._request_deadline(deadline - 90):
+        return _screen(i, day, sync, explicit_date, deadline)
+
+
+def _screen(i, day, sync, explicit_date, deadline):
     requested_day = day
     with db() as c:
-        s = settings(c)
-        cash = ledger.overview(c)["availableCash"]
+        s = settings(c) | v3.read(c) | dict(kronos_pred_days=8)
+        s["strategy_style"] = one(
+            c, "select active_style from v3_run_meta where run_id=?", i
+        ).get("active_style", s["strategy_style"])
         watch = {r["code"]: r for r in rows(c, "select * from watchlist_items")}
         level = one(
             c,
@@ -520,12 +551,12 @@ def screen(i, day, sync, explicit_date=True):
 
     if sync:
         if ths.sync is ths._DEFAULT_SYNC:
-            day, main, streak, limits = ths.sync_with_fallback(
+            day, main, _streak, limits = ths.sync_with_fallback(
                 day, allow_fallback=not explicit_date
             )
         else:
             try:
-                main, streak, limits = ths.sync(day)
+                main, _streak, limits = ths.sync(day)
             except StageError:
                 raise
             except Exception as exc:
@@ -593,56 +624,59 @@ def screen(i, day, sync, explicit_date=True):
 
     with market() as m:
         if not sync:
-            main, streak, limits = ths.leaders(m, day, set()), set(), None
+            main, _streak, limits = ths.leaders(m, day, set()), set(), None
         if temp := closing(m, s, day, limits):
             with db(True) as c:
                 level = save_temp(c, s, temp)
 
         universe_rows = universe(m, day)
 
-        # Stage 1: Local DuckDB static L1 + L2 wave-pattern pre-screen to converge shortlist.
-        static_passed_map = {}
-        bars_needed = []
-        for a in universe_rows:
-            code, th = a["code"], a["thscode"]
-            static_ok = all(t["passed"] for t in checks(a, s, day)[:4])
-            static_passed_map[code] = static_ok
-            if not a["latest"] or str(a["last_day"]) != day:
-                continue
-            if code in watch:
-                bars_needed.append(th)
-            elif static_ok and level != "RED" and th in main and th not in streak:
-                bars_needed.append(th)
-
-        bars_by_th = _batch_bars(m, bars_needed, day, 120)
-        kind_by_code = {}
-        l2_system = []
-        for a in universe_rows:
-            code, th = a["code"], a["thscode"]
-            b = bars_by_th.get(th)
-            if not b:
-                continue
-            kind = pattern(b, a["board"]) if th not in streak else None
-            kind_by_code[code] = kind
-            if (
-                static_passed_map.get(code)
-                and level != "RED"
-                and th in main
-                and kind in ("PULLBACK", "BREAKOUT")
-            ):
-                _, sector_score = main[th]
-                l2_system.append(
-                    (
-                        sector_score,
-                        1 if kind == "PULLBACK" else 0,
-                        D(str(a["liquidity"] or 0)),
-                        code,
-                    )
+        with db() as c:
+            calendars, crowd, catalysts = v3.context(c, day)
+        sectors = dict(
+            m.execute(
+                "select thscode,min(sector_name) from sector_constituents where updated_at<=? group by thscode",
+                [day],
+            ).fetchall()
+        )
+        benchmark = v3.benchmark_return(m, day)
+        preliminary = []
+        extras = {}
+        current = [
+            a
+            for a in universe_rows
+            if str(a["last_day"]) == day
+            and a["latest"]
+            and (a["code"] in watch or all(t["passed"] for t in checks(a, s, day)[:4]))
+        ]
+        for batch in batched(current, 128):
+            series = _batch_bars(
+                m, [a["thscode"] for a in batch], day, 61, latest_only=True
+            )
+            for a in batch:
+                code, th = a["code"], a["thscode"]
+                b = series.get(th, [])
+                cal = calendars.get(code, {})
+                extra = v3.barriers(a["board"], b, cal, day)
+                extras[code] = extra
+                if len(b) < 20 or not all(
+                    x["passed"] for x in extra + checks(a, s, day)[:4]
+                ):
+                    continue
+                sector, momentum = main.get(th, (sectors.get(th, ""), 0))
+                score = v3.scores(
+                    b,
+                    cal,
+                    momentum,
+                    crowd.get(sector, "NEW_CONCEPT"),
+                    catalysts.get(sector, (0, "")),
+                    benchmark,
                 )
-
-        l2_system.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
-        shortlist_codes = {item[3] for item in l2_system[:SHORTLIST_LIMIT]} | set(watch)
-
+                preliminary.append(score | dict(code=code, sector_name=sector))
+        shortlist_codes = {
+            e["code"]
+            for e in v3.wide(preliminary, s | dict(wide_net_size=SHORTLIST_LIMIT))
+        } | set(watch)
         # Stage 2: Remote fundamentals/notices ONLY for uncached shortlist stocks.
         remote_fund_failed = set()
         if sync:
@@ -664,159 +698,106 @@ def screen(i, day, sync, explicit_date=True):
                     ) from None
                 universe_rows = universe(m, day)
             for a in universe_rows:
-                if a["code"] in shortlist_codes and str(a["risk_date"]) != day:
+                if str(a["risk_date"]) != day or a["thscode"] in remote_fund_failed:
                     a["latest_net_profit"] = a["has_regulatory_risk"] = None
 
-        # Stage 3: Kronos future dates (extrapolate weekdays if official calendar ends at today).
-        dates = future_trading_days(m, day, s["kronos_pred_days"])
-
-        selected = []
+        dates = future_trading_days(m, day, 8)
+        by_code = {a["code"]: a for a in universe_rows}
+        rules_by_code = {}
         rejected = []
-        passed = 0
+        safe = set()
         for a in universe_rows:
-            code, th = a["code"], a["thscode"]
-            rules = checks(a, s, day)
-            static_ok = all(t["passed"] for t in rules[:4])
-            if not static_ok:
-                ok = False
-                rejected.append((i, code, th, a["name"], a["board"], dumps(rules)))
-            elif code in shortlist_codes:
-                ok = all(t["passed"] for t in rules)
-                if not ok:
-                    rejected.append((i, code, th, a["name"], a["board"], dumps(rules)))
+            code = a["code"]
+            rules = checks(a, s, day) + extras.get(
+                code, v3.barriers(a["board"], [], calendars.get(code, {}), day)
+            )
+            rules_by_code[code] = rules
+            if all(x["passed"] for x in rules):
+                safe.add(code)
             else:
-                explicit_fund_fail = (
-                    a["has_loss_warning"] is True
-                    or a["has_regulatory_risk"] is True
-                    or (
-                        a["latest_net_profit"] is not None
-                        and a["latest_net_profit"] < 0
+                rejected.append(
+                    (i, code, a["thscode"], a["name"], a["board"], dumps(rules))
+                )
+        selected = v3.wide([x for x in preliminary if x["code"] in safe], s)
+        wide_codes = {x["code"] for x in selected}
+        for code in watch.keys() - wide_codes:
+            if code in extras:
+                selected.append(
+                    dict(
+                        code=code,
+                        sector_name=sectors.get(by_code[code]["thscode"], ""),
+                        initial_style="WATCHING",
+                        final_style="WATCHING",
+                        s_track=0,
+                        s_lurk=0,
+                        s_break=0,
                     )
                 )
-                ok = not explicit_fund_fail
-                if not ok:
-                    rejected.append((i, code, th, a["name"], a["board"], dumps(rules)))
-            passed += int(ok)
-
-            if code not in shortlist_codes:
-                continue
-            if (not ok or th not in main or level == "RED") and code not in watch:
-                continue
-            if not a["latest"] or str(a["last_day"]) != day:
-                continue
-            b = bars_by_th.get(th) or bars(m, th, day, 120, True)
-            kind = kind_by_code.get(
-                code, pattern(b, a["board"]) if th not in streak else None
-            )
-            system = (
-                ok
-                and level != "RED"
-                and th in main
-                and kind in ("PULLBACK", "BREAKOUT")
-            )
-            if not system and code not in watch:
-                continue
-            sector, score = main.get(th, ("", 0))
-            w = watch.get(code, {})
-            src = ("BOTH" if system else "WATCHLIST") if w else "SYSTEM"
-            entry = dict(
+        history = _batch_bars(
+            m, [by_code[e["code"]]["thscode"] for e in selected], day, 120
+        )
+        for e in selected:
+            code = e["code"]
+            a = by_code[code]
+            system = code in wide_codes
+            e.update(
                 run_id=i,
                 trade_date=day,
-                code=code,
-                thscode=th,
+                thscode=a["thscode"],
                 name=a["name"],
                 board=a["board"],
-                sector_name=sector,
-                source=src,
-                pattern_type=kind or "WATCHING",
-                board_allowed=rules[0]["passed"],
+                in_wide_net=system,
+                source=("BOTH" if code in watch else "SYSTEM")
+                if system
+                else "WATCHLIST",
+                pattern_type="PULLBACK"
+                if e["initial_style"] == "LURK"
+                else e["initial_style"],
+                board_allowed=rules_by_code[code][0]["passed"],
                 latest_close=money(a["latest"]),
-                intraday_watch_enabled=w.get("intraday_watch_enabled", True),
-                l1_checks_json=dumps(rules),
+                intraday_watch_enabled=watch.get(code, {}).get(
+                    "intraday_watch_enabled", True
+                ),
+                l1_checks_json=dumps(rules_by_code[code]),
+                pe=a.get("pe_ttm"),
+                pb=a.get("pb"),
+                profit_yoy=calendars.get(code, {}).get("latest_q_yoy_pct"),
             )
-            selected.append((score, entry, b, ok and kind is not None, w))
-
     with db(True) as c:
         c.executemany("insert into funnel_l1_rejections values (?,?,?,?,?,?)", rejected)
-    selected.sort(key=lambda v: -v[0])
-    system_codes = {
-        v[1]["code"]
-        for v in [x for x in selected if x[1]["source"] != "WATCHLIST"][:25]
-    }
-    selected = [v for v in selected if v[1]["code"] in system_codes or v[4]]
-    predictions = predict.run(
-        [
-            dict(code=e["code"], bars=b, dates=dates)
-            for _, e, b, _, _ in selected
-            if len(dates) == s["kronos_pred_days"] and len(b) >= 120
-        ],
-        s["kronos_model_tier"],
-    )
+    jobs = [
+        dict(
+            code=e["code"],
+            bars=history[e["thscode"]],
+            dates=dates,
+            deadline=min(deadline - 15, time.monotonic() + 140),
+        )
+        for e in selected
+        if len(dates) == 8 and len(history[e["thscode"]]) >= 60
+    ]
+    predictions = predict.run(jobs, s["kronos_model_tier"]) if jobs else {}
     device = "skipped"
     qualified = []
-    for _, e, _, ok, w in selected:
+    for e in selected:
         pred = predictions.get(e["code"], {})
-        close = D(e["latest_close"])
-        low = D(w.get("custom_buy_low") or money(close * D(".98")))
-        high = D(w.get("custom_buy_high") or close)
-        if not w.get("custom_buy_high"):
-            high = max(high, low)
-        if not w.get("custom_buy_low"):
-            low = min(low, high)
-        mid = D(money((low + high) / 2))
-        stop = D(
-            w.get("custom_stop_loss")
-            or money(mid * (1 - D(s["default_stop_loss_pct"]) / 100))
-        )
-        e.update(
-            kronos_status=pred.get("status", "UNAVAILABLE"),
-            buy_low=money(low),
-            buy_high=money(high),
-            buy_mid=money(mid),
-            stop_loss_price=money(stop),
-            stop_loss_pct=ledger.pct(mid - stop, mid),
-            tier="WATCHLIST_ONLY" if w else "FILTERED_L3",
-            target_price=None,
-            rr_ratio=None,
-        )
-        if e["kronos_status"] != "OK":
-            continue
-        device = pred["device"]
-        target = D(str(pred["target"]))
-        cache_prediction(e, day, s, pred)
-        ratio = raw_rr(mid, stop, target)
-        e.update(
-            target_price=money(target),
-            target_gain_pct=ledger.pct(target - mid, mid),
-            rr_ratio=money(ratio) if ratio is not None else None,
-        )
-        if (
-            not ok
-            or not ratio
-            or level not in ("GREEN", "YELLOW")
-            or level == "YELLOW"
-            and e["pattern_type"] != "PULLBACK"
-        ):
-            continue
-        if ratio >= D(s["min_rr_ratio"]):
-            qualified.append((ratio, e))
-        elif ratio >= D("1.5"):
-            e["tier"] = "NEAR_MISS"
-    top = [e for _, e in sorted(qualified, key=lambda pair: -pair[0])[:5]]
-    for e in top:
-        n, total = size(s, cash, D(e["buy_mid"]))
-        e.update(
-            tier="TOP_PICK",
-            suggested_shares=n,
-            suggested_amount=total,
-            capital_insufficient=n < 100,
-        )
-    candidates = [v[1] for v in selected]
-    with ThreadPoolExecutor(4) as pool:
-        summaries = list(pool.map(lambda e: config.summary(s, e), candidates))
+        if v3.price(e, history[e["thscode"]], pred, s) and e["in_wide_net"]:
+            qualified.append(e)
+        if e["kronos_status"] == "OK":
+            device = pred["device"]
+            cache_prediction(e, day, s, pred)
+    meta = v3.committee(selected, s, deadline, online=sync)
+    top = v3.finalize(selected, s, level or "RED", meta["llm_degraded"])
+    meta.update(
+        run_id=i,
+        active_style=s["strategy_style"],
+        n0_universe=len(universe_rows),
+        n1_board_safe=len(safe),
+        n2_wide_net=len(wide_codes),
+    )
     with db(True) as c:
-        for e, words in zip(candidates, summaries, strict=False):
-            insert(c, "funnel_candidates", e | words)
+        c.execute("delete from v3_run_meta where run_id=?", (i,))
+        v3.persist(c, selected, meta)
+    candidates = selected
     gaps = []
     if not level:
         gaps.append("行情温度")
@@ -843,12 +824,12 @@ def screen(i, day, sync, explicit_date=True):
         status="PARTIAL" if partial else "SUCCESS",
         temperature_level=level or "RED",
         n0_universe=len(universe_rows),
-        n1_after_l1=passed,
-        n2_after_l2=len(selected),
+        n1_after_l1=len(safe),
+        n2_after_l2=len(wide_codes),
         n3_after_kronos=len(qualified),
         n4_final_top=len(top),
         kronos_device=device,
-        llm_degraded=any(a["summary_source"] == "RULE_TEMPLATE" for a in summaries),
+        llm_degraded=meta["llm_degraded"],
         error_message="缺少" + "、".join(gaps) if partial else None,
     )
 

@@ -2,6 +2,7 @@ import json
 from datetime import timedelta
 
 from . import backtest, funnel, ledger, news, radar, sentinel
+from . import v3_engine as v3
 from .db import (
     D,
     Error,
@@ -30,29 +31,130 @@ def candidates(c, day=None):
     if day:
         q += " and trade_date=?"
         args = (day,)
-    result = rows(c, f"select * from funnel_candidates where run_id=({q})", *args)
-    return sorted(result, key=lambda r: -D(r["rr_ratio"] or "-1"))
+    records = rows(
+        c,
+        f"select * from funnel_candidates where run_id=({q}) order by cast(rr_ratio as real) desc",
+        *args,
+    )
+    if not records:
+        return []
+    profiles = {
+        e["code"]: e
+        for e in rows(
+            c,
+            "select * from v3_candidate_profiles where run_id=?",
+            records[0]["run_id"],
+        )
+    }
+    for e in records:
+        e.update(profiles.get(e["code"], {}))
+    return sorted(
+        records,
+        key=lambda e: (
+            e.get("stage_status") != "FINAL_SELECTED",
+            -e.get("s_final", 0),
+            -e.get("s_track", 0),
+        ),
+    )
+
+
+def candidate(e):
+    if not e.get("stage_status"):
+        return dto(e)
+    return dto(e) | dict(
+        pickStyle=e["final_style"],
+        noticeTitles=json.loads(e["notice_titles_json"]),
+        scoreBreakdown=json.loads(e["score_breakdown_json"]),
+    )
+
+
+def switch(c, r):
+    style = r["strategy_style"]
+    v3.save(c, dict(strategy_style=style))
+    run = one(
+        c,
+        "select f.* from funnel_runs f join v3_run_meta m on f.id=m.run_id where status in ('SUCCESS','PARTIAL') order by id desc",
+    )
+    meta = one(c, "select * from v3_run_meta where run_id=?", run.get("id"))
+    active = bool(meta and r.get("recalculate_now", True))
+    top = []
+    if active:
+        entries = rows(
+            c,
+            "select f.*,p.* from funnel_candidates f join v3_candidate_profiles p using(run_id,code) where f.run_id=?",
+            run["id"],
+        )
+        pool = [e for e in entries if e["in_wide_net"]]
+        engine = settings(c) | v3.read(c)
+        v3.wide(
+            pool,
+            engine | dict(wide_net_size=max(engine["wide_net_size"], len(pool))),
+            True,
+        )
+        for e in pool:
+            if e["stage_status"] == "LOW_RR" and not e["preliminary_reason"]:
+                e["passed_preliminary"] = True
+        top = v3.finalize(
+            entries,
+            engine,
+            run["temperature_level"],
+            meta["llm_degraded"],
+        )
+        meta.update(active_style=style)
+        v3.persist(c, entries, meta, True)
+        update(c, "funnel_runs", dict(n4_final_top=len(top)), "id=?", run["id"])
+        run = funnel.run_view(
+            one(
+                c,
+                "select f.*,m.* from funnel_runs f join v3_run_meta m on m.run_id=f.id where f.id=?",
+                run["id"],
+            )
+        )
+    return dict(
+        strategyStyle=style,
+        recalculated=active,
+        llmCallsUsed=0,
+        message="已按最新风格重算" if active else "已保存风格",
+        run=run if active else None,
+        topCandidates=[candidate(e) for e in top if not e["removed_from_today"]],
+    )
 
 
 def dashboard(c):
     temp = funnel.snapshot(c)
     picks = candidates(c)
     red = temp.get("level") == "RED"
+    allowed = boards(settings(c))
     top = [
-        dto(p)
+        candidate(p)
         for p in picks
         if temp
+        and p["board"] in allowed
         and not p["removed_from_today"]
-        and (p["tier"] == "TOP_PICK" or red and p["tier"] == "NEAR_MISS")
+        and (
+            p["tier"] == "TOP_PICK"
+            or red
+            and not p.get("stage_status")
+            and p["tier"] == "NEAR_MISS"
+        )
     ]
+    summary = one(
+        c,
+        "select m.*,f.trade_date from v3_run_meta m join funnel_runs f on f.id=m.run_id where status in ('SUCCESS','PARTIAL') order by f.id desc",
+    )
     return dict(
+        activeStyle=v3.read(c)["strategy_style"],
+        redTrialBanner="红灯防守期，仅轻仓试错，切忌重仓追高" if red else None,
+        latestRunSummary=dto(summary) | dict(quotaLabel=f"精选 {len(top)} 只")
+        if summary
+        else None,
         temperature=dto(temp) if temp else None,
         sentinel=sentinel.status(c),
         positions=ledger.overview(c)["positions"],
         topCandidates=top,
         nearMissCount=sum(p["tier"] == "NEAR_MISS" for p in picks),
         candidateEmptyReason="MARKET_RED"
-        if red
+        if red and not any(p.get("redTrialMode") for p in top)
         else None
         if top
         else "NOT_RUN_YET"
@@ -106,11 +208,34 @@ def detail(c, code, n):
     quote = sentinel.current_quotes.get(info["thscode"])
     if quote and quote[0] == today():
         _, price, change = quote
+    profile = one(
+        c,
+        "select * from v3_candidate_profiles where code=? and run_id=?",
+        code,
+        e.get("run_id"),
+    )
     pe = risk.get("pe_ttm")
     return (
         info
         | dict(
             boardAllowed=info["board"] in boards(settings(c)),
+            aiCommitteeArchive=candidate(profile) if profile else None,
+            **(
+                {
+                    k: candidate(profile)[k]
+                    for k in (
+                        "pickStyle",
+                        "stopAnchorSource",
+                        "targetFormulaNote",
+                        "kronosP20",
+                        "kronosP50",
+                        "kronosP80",
+                        "techSupportPrice",
+                    )
+                }
+                if profile
+                else {}
+            ),
             sectorName=e.get("sector_name", ""),
             latestPrice=price,
             dayChangePct=change,
@@ -178,7 +303,7 @@ def save_watch(c, r, code=None):
 def page(c, kind, q, export=False):
     sectors = []
     if kind == "ScreenerCandidates":
-        data = [dto(e) for e in candidates(c, q.get("tradeDate"))]
+        data = [candidate(e) for e in candidates(c, q.get("tradeDate"))]
         sectors = sorted({x["sectorName"] for x in data if x["sectorName"]})
     elif kind == "Watchlist":
         data = watches(c)
@@ -198,13 +323,16 @@ def page(c, kind, q, export=False):
                 "select * from portfolio_trades where not is_deleted order by trade_date desc,id desc",
             )
         ]
-    elif kind in ("Backtests", "PaperTrades"):
+    elif kind == "PaperTrades":
+        data = [
+            dto(row)
+            for row in rows(
+                c, "select * from paper_trades order by trade_date desc,id desc"
+            )
+        ]
+    elif kind == "Backtests":
         p, n = q["page"], q["pageSize"]
-        table, ordering, convert = (
-            ("backtest_runs", "id desc", backtest.view)
-            if kind == "Backtests"
-            else ("paper_trades", "trade_date desc,id desc", dto)
-        )
+        table, ordering, convert = "backtest_runs", "id desc", backtest.view
         total = c.execute("select count(*) from " + table).fetchone()[0]
         page = rows(
             c,
@@ -227,7 +355,12 @@ def page(c, kind, q, export=False):
         ]
     else:
         data = []
-    threshold = D(settings(c)["min_rr_ratio"])
+    engine = v3.read(c)
+    threshold = (
+        D(engine["min_rr_" + engine["strategy_style"].lower()])
+        if kind == "ScreenerCandidates"
+        else D(settings(c)["min_rr_ratio"])
+    )
 
     def match(x):
         if (
@@ -239,6 +372,9 @@ def page(c, kind, q, export=False):
         ):
             return False
         for key, field in dict(
+            pickStyles="pickStyle",
+            stageStatuses="stageStatus",
+            pickStyle="pickStyle",
             sources="source",
             patterns="patternType",
             sectors="sectorName",
@@ -252,6 +388,13 @@ def page(c, kind, q, export=False):
         ).items():
             if q.get(key) and x.get(field) not in q[key].split(","):
                 return False
+        if (
+            q.get("wideNetOnly")
+            and not x.get("inWideNet")
+            or q.get("catalystOnly")
+            and not x.get("catalystMatched")
+        ):
+            return False
         if q.get("minRrOnly") and D(x.get("rrRatio") or "0") < threshold:
             return False
         pnl = D(x.get("realizedNetPnl") or x.get("netPnl") or 0)
@@ -279,8 +422,8 @@ def page(c, kind, q, export=False):
 SHEETS = {
     "ScreenerCandidates": (
         "选股候选池",
-        "tradeDate code name board sectorName source patternType tier boardAllowed latestClose buyLow buyHigh buyMid stopLossPrice stopLossPct targetPrice targetGainPct rrRatio suggestedShares suggestedAmount capitalInsufficient kronosStatus summarySource plainWhyFocus plainRiskTips plainTomorrowPlan intradayWatchEnabled removedFromToday",
-        "交易日 代码 名称 板块 所属行业 来源 形态 层级 板块允许 收盘价 低吸下限 低吸上限 低吸均价 止损价 止损比例 目标价 预期涨幅 盈亏比 建议股数 建议金额 资金不足 预测状态 点评来源 关注原因 风险提示 次日计划 盘中盯盘 今日移除",
+        "tradeDate code name board sectorName source patternType tier boardAllowed latestClose buyLow buyHigh buyMid stopLossPrice stopLossPct targetPrice targetGainPct rrRatio suggestedShares suggestedAmount capitalInsufficient kronosStatus summarySource plainWhyFocus plainRiskTips plainTomorrowPlan intradayWatchEnabled removedFromToday pickStyle stageStatus sTrack sKronos sAi sFinal stopAnchorSource aiVetoReason",
+        "交易日 代码 名称 板块 所属行业 来源 形态 层级 板块允许 收盘价 低吸下限 低吸上限 低吸均价 止损价 止损比例 目标价 预期涨幅 盈亏比 建议股数 建议金额 资金不足 预测状态 点评来源 关注原因 风险提示 次日计划 盘中盯盘 今日移除 风格 阶段 赛道分 空间分 终审分 综合分 止损锚点 否决理由",
     ),
     "Alerts": (
         "盯盘警报流水",
@@ -292,10 +435,15 @@ SHEETS = {
         "tradeDate code name board side price shares grossAmount commission transferFee stampDuty totalFee realizedNetPnl stopLossPrice targetProfitPrice note",
         "交易日 代码 名称 板块 方向 成交价 股数 成交额 佣金 过户费 印花税 总税费 已实现净盈亏 止损价 目标价 备注",
     ),
+    "PaperTrades": (
+        "模拟仓交割单",
+        "tradeDate code name side price shares grossAmount totalFee realizedNetPnl returnPct pickStyle entryTempLevel stopLossPrice",
+        "日期 代码 名称 方向 成交价 股数 金额 税费 净盈亏 收益率 风格 入场温度 止损价",
+    ),
     "BacktestTrades": (
         "历史回测明细",
-        "code name buyDate buyPrice sellDate sellPrice shares sellReason totalFee netPnl returnPct",
-        "代码 名称 买入日期 买入价 卖出日期 卖出价 股数 卖出原因 双边税费 净盈亏 收益率（%）",
+        "code name buyDate buyPrice sellDate sellPrice shares sellReason totalFee netPnl returnPct pickStyle entryTempLevel stopLossPrice",
+        "代码 名称 买入日期 买入价 卖出日期 卖出价 股数 卖出原因 双边税费 净盈亏 收益率（%） 风格 入场温度 止损价",
     ),
     "RadarCommodities": (
         "商品涨价与去库雷达",
@@ -314,6 +462,14 @@ SHEETS = {
     ),
 }
 LABELS = dict(
+    LURK="低位潜伏",
+    YELLOW="黄灯",
+    FINAL_SELECTED="终审入选",
+    FINAL_ELIMINATED="终审淘汰",
+    PRELIMINARY_ELIMINATED="初审淘汰",
+    VETOED="否决",
+    LOW_RR="盈亏比不足",
+    SECTOR_CAP_REPLACED="板块递补",
     MAIN="主板",
     CHINEXT="创业板",
     STAR="科创板",
@@ -420,6 +576,9 @@ def workbook(kind, records):
             "pushStatus",
             "side",
             "sellReason",
+            "pickStyle",
+            "entryTempLevel",
+            "stageStatus",
         ):
             return LABELS.get(v, "其他")
         if isinstance(v, str) and v.startswith("="):
