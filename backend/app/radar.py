@@ -1379,50 +1379,97 @@ def sync_sector_crowding_from_duckdb(
     Works seamlessly even when available history < 120 days (e.g. 82 trading days) as long as >= 5 days.
     """
     day = trade_date or today()
-    # 1. Vectorized backfill of sector_turnover_history from index_daily_bars + daily_bars
-    m.execute(
+
+    def _as_date(val) -> date | None:
+        if val is None:
+            return None
+        if isinstance(val, date):
+            return val
+        return date.fromisoformat(str(val)[:10])
+
+    idx_bounds = m.execute(
         """
-        INSERT OR REPLACE INTO sector_turnover_history
-          (sector_code, sector_name, trade_date, close, change_1d_pct,
-           turnover, market_total_turnover, turnover_share_pct)
-        WITH mkt AS (
-          SELECT trade_date, SUM(turnover) AS market_total_turnover
-          FROM daily_bars
-          WHERE turnover IS NOT NULL AND turnover > 0
-          GROUP BY trade_date
-        ),
-        idx_bars AS (
-          SELECT
-            i.index_code AS sector_code,
-            i.index_name AS sector_name,
-            i.trade_date,
-            i.close,
-            LAG(i.close) OVER (PARTITION BY i.index_code ORDER BY i.trade_date) AS prev_close,
-            i.turnover,
-            COALESCE(m.market_total_turnover, 0.0) AS market_total_turnover
-          FROM index_daily_bars i
-          LEFT JOIN mkt m ON m.trade_date = i.trade_date
-          WHERE i.index_type != 'BROAD'
-            AND i.turnover IS NOT NULL
-            AND i.turnover > 0
+        SELECT MIN(trade_date), MAX(trade_date)
+        FROM index_daily_bars
+        WHERE index_type != 'BROAD'
+          AND turnover IS NOT NULL
+          AND turnover > 0
+        """
+    ).fetchone()
+    min_idx_d = _as_date(idx_bounds[0]) if idx_bounds else None
+    max_idx_d = _as_date(idx_bounds[1]) if idx_bounds else None
+
+    if min_idx_d is not None and max_idx_d is not None:
+        hist_bounds = m.execute(
+            "SELECT MIN(trade_date), MAX(trade_date) FROM sector_turnover_history"
+        ).fetchone()
+        min_hist_d = _as_date(hist_bounds[0]) if hist_bounds else None
+        max_hist_d = _as_date(hist_bounds[1]) if hist_bounds else None
+
+        if (
+            min_hist_d is not None
+            and max_hist_d is not None
+            and min_hist_d <= min_idx_d
+        ):
+            scan_start_d = max(min_idx_d, max_hist_d - timedelta(days=15))
+        else:
+            scan_start_d = min_idx_d
+
+        scan_start = scan_start_d.isoformat()
+        scan_end = max_idx_d.isoformat()
+
+        # 1. Bounded vectorized backfill / incremental refresh of sector_turnover_history
+        m.execute(
+            """
+            INSERT OR REPLACE INTO sector_turnover_history
+              (sector_code, sector_name, trade_date, close, change_1d_pct,
+               turnover, market_total_turnover, turnover_share_pct)
+            WITH mkt AS (
+              SELECT trade_date, SUM(turnover) AS market_total_turnover
+              FROM daily_bars
+              WHERE trade_date BETWEEN ? AND ?
+                AND turnover IS NOT NULL AND turnover > 0
+              GROUP BY trade_date
+            ),
+            idx_bars AS (
+              SELECT
+                i.index_code AS sector_code,
+                i.index_name AS sector_name,
+                i.trade_date,
+                i.close,
+                LAG(i.close) OVER (PARTITION BY i.index_code ORDER BY i.trade_date) AS prev_close,
+                i.turnover,
+                COALESCE(m.market_total_turnover, 0.0) AS market_total_turnover
+              FROM index_daily_bars i
+              LEFT JOIN mkt m ON m.trade_date = i.trade_date
+              WHERE i.trade_date BETWEEN ? AND ?
+                AND i.index_type != 'BROAD'
+                AND i.turnover IS NOT NULL
+                AND i.turnover > 0
+            )
+            SELECT
+              b.sector_code,
+              b.sector_name,
+              b.trade_date,
+              b.close,
+              COALESCE(
+                CASE WHEN b.prev_close IS NOT NULL AND b.prev_close > 0 AND b.close IS NOT NULL
+                     THEN ROUND(((b.close / b.prev_close) - 1.0) * 100.0, 4)
+                     ELSE NULL END,
+                h.change_1d_pct
+              ) AS change_1d_pct,
+              b.turnover,
+              b.market_total_turnover,
+              CASE WHEN b.market_total_turnover > 0
+                   THEN ROUND(b.turnover * 100.0 / b.market_total_turnover, 4)
+                   ELSE 0.0 END AS turnover_share_pct
+            FROM idx_bars b
+            LEFT JOIN sector_turnover_history h
+              ON h.sector_code = b.sector_code AND h.trade_date = b.trade_date
+            WHERE b.market_total_turnover > 0
+            """,
+            [scan_start, scan_end, scan_start, scan_end],
         )
-        SELECT
-          sector_code,
-          sector_name,
-          trade_date,
-          close,
-          CASE WHEN prev_close IS NOT NULL AND prev_close > 0 AND close IS NOT NULL
-               THEN ROUND(((close / prev_close) - 1.0) * 100.0, 4)
-               ELSE NULL END AS change_1d_pct,
-          turnover,
-          market_total_turnover,
-          CASE WHEN market_total_turnover > 0
-               THEN ROUND(turnover * 100.0 / market_total_turnover, 4)
-               ELSE 0.0 END AS turnover_share_pct
-        FROM idx_bars
-        WHERE market_total_turnover > 0
-        """
-    )
 
     target_row = m.execute(
         "SELECT MAX(trade_date) FROM sector_turnover_history WHERE trade_date <= ?",
@@ -1504,6 +1551,7 @@ def sync_sector_crowding_from_duckdb(
           a.avg20_turn
         FROM cur c
         JOIN agg a ON a.sector_code = c.sector_code
+        ORDER BY c.turnover_share_pct DESC, c.sector_code ASC
         """,
         target_day,
         target_day,

@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -24,8 +25,66 @@ INDEX = "a-share-index/"
 SPECIAL = "a-share/special-data/"
 BROAD = {"000001.SH": ("上证指数", "BROAD"), "000300.SH": ("沪深300", "BROAD")}
 RETRY_DELAYS = (0, 0.5, 1.5, 3.0)
+RETRY_AFTER_MAX_SEC = 10.0
+THS_MIN_INTERVAL_SEC = 0.16
+INDEX_RETRY_COOLDOWNS = (1.5, 3.0)
+INDEX_MAX_WORKERS = 2
+LEADER_COLLAPSE_THRESHOLD = 20
+LEADER_FALLBACK_MIN_SECTORS = 50
+LEADER_FALLBACK_LOOKBACK_DAYS = 7
 _SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000
 _LOG = logging.getLogger("my_stock")
+_THROTTLE_LOCK = threading.Lock()
+_LAST_REQUEST_AT = 0.0
+_BAD_CODE_RE = re.compile(r"code=(3001|3004)\b")
+_LEADER_RANKS_SQL = """with b as (select *,row_number() over(partition by index_code order by trade_date desc) n from index_daily_bars where trade_date<=? and index_type!='BROAD')
+ select index_code,index_name,max(close) filter(n=1) latest,max(close) filter(n=6) p5,
+ max(close) filter(n=11) p10,sum(turnover::decimal(24,2)) filter(n<=5) t5,sum(turnover::decimal(24,2)) t20
+ from b where n<=20 group by 1,2 having count(*)=20 and max(trade_date)=?"""
+
+
+def _min_interval_sec() -> float:
+    raw = os.getenv("MY_STOCK_THS_MIN_INTERVAL_SEC")
+    if raw is not None and raw.strip() != "":
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return max(0.0, float(THS_MIN_INTERVAL_SEC))
+
+
+def _throttle_wait() -> None:
+    global _LAST_REQUEST_AT
+    interval = _min_interval_sec()
+    if interval <= 0:
+        return
+    with _THROTTLE_LOCK:
+        now = time.monotonic()
+        target = max(now, _LAST_REQUEST_AT + interval)
+        _LAST_REQUEST_AT = target
+    wait = target - now
+    if wait > 0:
+        time.sleep(wait)
+
+
+def _parse_retry_after(resp) -> float | None:
+    headers = getattr(resp, "headers", None)
+    if not headers:
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0:
+        return None
+    return min(val, float(RETRY_AFTER_MAX_SEC))
+
+
+def _is_bad_code_error(exc: Exception) -> bool:
+    return bool(_BAD_CODE_RE.search(str(exc)))
 
 
 def _extract_url_secrets(url):
@@ -76,9 +135,12 @@ def get(path, **params):
     delays = (0,) if is_snapshot else RETRY_DELAYS
     timeout = 4 if is_snapshot else 15
     last_reason = "同花顺数据暂不可用"
+    next_delay: float | None = None
     for attempt, delay in enumerate(delays):
-        if delay:
-            time.sleep(delay)
+        sleep_sec = delay if next_delay is None else next_delay
+        next_delay = None
+        if sleep_sec > 0:
+            time.sleep(sleep_sec)
         try:
             resp = httpx.get(
                 "https://fuyao.aicubes.cn/api/" + path,
@@ -89,6 +151,10 @@ def get(path, **params):
             if resp.status_code in (429, 502, 503, 504):
                 last_reason = f"同花顺接口限流或异常(HTTP {resp.status_code})"
                 if attempt < len(delays) - 1:
+                    if resp.status_code == 429 and not is_snapshot:
+                        retry_after = _parse_retry_after(resp)
+                        if retry_after is not None:
+                            next_delay = retry_after
                     continue
                 break
             resp.raise_for_status()
@@ -787,6 +853,7 @@ def indexes(m, day):
     catalog = BROAD.copy()
     for tag, kind in [("industry", "INDUSTRY"), ("cn_concept", "CONCEPT")]:
         try:
+            _throttle_wait()
             catalog.update(
                 {
                     i["thscode"]: (i["name"], kind)
@@ -809,7 +876,8 @@ def indexes(m, day):
         ).fetchall()
     }
     target_d = date.fromisoformat(day)
-    end_ms = ms(day)
+    day_start_ms = ms(day)
+    end_ms = day_start_ms + 86400000 - 1
 
     def window_start(group):
         incremental = True
@@ -819,28 +887,20 @@ def indexes(m, day):
                 incremental = False
                 break
         lookback = 15 if incremental else 120
-        return end_ms - lookback * 86400000
+        return day_start_ms - lookback * 86400000
 
     broad_codes = list(BROAD)
     other_codes = [c for c in catalog if c not in BROAD]
 
-    def fetch_group(group, strict=False):
-        try:
-            series_list = items(
-                INDEX + "prices/historical-batch",
-                thscodes=",".join(group),
-                interval="1d",
-                start=window_start(group),
-                end=end_ms,
-            )
-        except Exception as exc:
-            if strict:
-                raise
-            _LOG.warning(
-                "[eod_sync:indexes] 板块指数批量历史K线降级: %s",
-                sanitize(f"{type(exc).__name__}: {exc}"),
-            )
-            return []
+    def fetch_group_raw(group):
+        _throttle_wait()
+        series_list = items(
+            INDEX + "prices/historical-batch",
+            thscodes=",".join(group),
+            interval="1d",
+            start=window_start(group),
+            end=end_ms,
+        )
         batch_records = []
         for series in series_list:
             code = series.get("thscode")
@@ -869,13 +929,107 @@ def indexes(m, day):
                 )
         return batch_records
 
-    all_records = fetch_group(broad_codes, strict=True)
-    if other_codes:
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            for batch_records in pool.map(
-                lambda g: fetch_group(g, strict=False), batched(other_codes, 10)
-            ):
+    def _fetch_with_bisect(group):
+        try:
+            return fetch_group_raw(group), []
+        except Exception as exc:
+            if len(group) <= 1:
+                _LOG.warning(
+                    "[eod_sync:indexes] 单板块指数补拉失败 code=%s err=%s",
+                    group[0] if group else "",
+                    sanitize(f"{type(exc).__name__}: {exc}"),
+                )
+                return [], list(group)
+            return _bisect_children(group)
+
+    def _bisect_children(group):
+        mid = len(group) // 2
+        left_recs, left_failed = _fetch_with_bisect(group[:mid])
+        right_recs, right_failed = _fetch_with_bisect(group[mid:])
+        return left_recs + right_recs, left_failed + right_failed
+
+    all_records = fetch_group_raw(broad_codes)
+    groups = [tuple(g) for g in batched(other_codes, 10)]
+    ok_batches = 0
+    failed_batches = 0
+    retried_batches = 0
+    failed_codes: list[str] = []
+    pending_groups: list[tuple[tuple[str, ...], Exception]] = []
+
+    if groups:
+
+        def _fetch_round1(group):
+            try:
+                return True, group, fetch_group_raw(group), None
+            except Exception as exc:
+                return False, group, [], exc
+
+        with ThreadPoolExecutor(max_workers=INDEX_MAX_WORKERS) as pool:
+            for ok, group, batch_records, exc in pool.map(_fetch_round1, groups):
+                if ok:
+                    all_records.extend(batch_records)
+                    ok_batches += 1
+                else:
+                    _LOG.warning(
+                        "[eod_sync:indexes] 板块指数首轮批量拉取失败，加入补拉队列 size=%d err=%s",
+                        len(group),
+                        sanitize(f"{type(exc).__name__}: {exc}"),
+                    )
+                    pending_groups.append((group, exc))
+
+    cooldowns = tuple(INDEX_RETRY_COOLDOWNS)
+    for round_idx, cooldown in enumerate(cooldowns):
+        if not pending_groups:
+            break
+        if cooldown > 0:
+            time.sleep(cooldown)
+        is_last_round = round_idx == len(cooldowns) - 1
+        next_pending: list[tuple[tuple[str, ...], Exception]] = []
+        for group, prev_exc in pending_groups:
+            retried_batches += 1
+            if _is_bad_code_error(prev_exc) and len(group) > 1:
+                recs, bad = _bisect_children(group)
+                all_records.extend(recs)
+                if bad:
+                    failed_batches += 1
+                    failed_codes.extend(bad)
+                else:
+                    ok_batches += 1
+                continue
+            try:
+                batch_records = fetch_group_raw(group)
                 all_records.extend(batch_records)
+                ok_batches += 1
+            except Exception as exc:
+                if (_is_bad_code_error(exc) or is_last_round) and len(group) > 1:
+                    _LOG.warning(
+                        "[eod_sync:indexes] 板块指数补拉持续失败或命中坏代码，执行二分拆批 size=%d round=%d err=%s",
+                        len(group),
+                        round_idx + 1,
+                        sanitize(f"{type(exc).__name__}: {exc}"),
+                    )
+                    recs, bad = _bisect_children(group)
+                    all_records.extend(recs)
+                    if bad:
+                        failed_batches += 1
+                        failed_codes.extend(bad)
+                    else:
+                        ok_batches += 1
+                elif is_last_round:
+                    _LOG.warning(
+                        "[eod_sync:indexes] 板块指数最终补拉失败 codes=%s err=%s",
+                        ",".join(group),
+                        sanitize(f"{type(exc).__name__}: {exc}"),
+                    )
+                    failed_batches += 1
+                    failed_codes.extend(group)
+                else:
+                    next_pending.append((group, exc))
+        pending_groups = next_pending
+
+    for group, _exc in pending_groups:
+        failed_batches += 1
+        failed_codes.extend(group)
 
     if all_records:
         m.execute("begin")
@@ -892,17 +1046,55 @@ def indexes(m, day):
                 pass
             raise
 
+    synced_today = m.execute(
+        "select count(distinct index_code) from index_daily_bars where trade_date=? and index_type!='BROAD'",
+        [day],
+    ).fetchone()[0]
+    has_issue = bool(failed_codes) or (
+        len(other_codes) >= LEADER_COLLAPSE_THRESHOLD
+        and synced_today < LEADER_COLLAPSE_THRESHOLD
+    )
+    log_fn = _LOG.warning if has_issue else _LOG.info
+    log_fn(
+        "[eod_sync:indexes] 板块指数同步完成 day=%s catalog_total=%d ok_batches=%d/%d retried_batches=%d failed_batches=%d failed_codes=%d synced_today=%d",
+        day,
+        len(catalog),
+        ok_batches,
+        len(groups),
+        retried_batches,
+        failed_batches,
+        len(failed_codes),
+        synced_today,
+    )
+
 
 def leaders(m, day, hot, refresh=False):
-    ranks = rows(
-        m,
-        """with b as (select *,row_number() over(partition by index_code order by trade_date desc) n from index_daily_bars where trade_date<=? and index_type!='BROAD')
- select index_code,index_name,max(close) filter(n=1) latest,max(close) filter(n=6) p5,
- max(close) filter(n=11) p10,sum(turnover::decimal(24,2)) filter(n<=5) t5,sum(turnover::decimal(24,2)) t20
- from b where n<=20 group by 1,2 having count(*)=20 and max(trade_date)=?""",
-        day,
-        day,
-    )
+    ranks = rows(m, _LEADER_RANKS_SQL, day, day)
+    if len(ranks) < LEADER_COLLAPSE_THRESHOLD:
+        min_fallback = (
+            date.fromisoformat(day) - timedelta(days=LEADER_FALLBACK_LOOKBACK_DAYS)
+        ).isoformat()
+        cand_dates = [
+            str(r[0])
+            for r in m.execute(
+                "select distinct trade_date from index_daily_bars "
+                "where trade_date>=? and trade_date<? and index_type!='BROAD' "
+                "order by trade_date desc",
+                [min_fallback, day],
+            ).fetchall()
+        ]
+        for cand_day in cand_dates:
+            cand_ranks = rows(m, _LEADER_RANKS_SQL, cand_day, cand_day)
+            if len(cand_ranks) >= LEADER_FALLBACK_MIN_SECTORS:
+                _LOG.warning(
+                    "[eod_sync:leaders] 当日有效板块数坍塌，回退至前序完整交易日 day=%s collapsed_count=%d fallback_day=%s fallback_count=%d",
+                    day,
+                    len(ranks),
+                    cand_day,
+                    len(cand_ranks),
+                )
+                ranks = cand_ranks
+                break
     for row in ranks:
         p, p5, p10, t5, t20 = (
             D(str(row[k] or 0)) for k in ("latest", "p5", "p10", "t5", "t20")
@@ -911,30 +1103,61 @@ def leaders(m, day, hot, refresh=False):
             100 * (p / p5 + p / p10 - 2) + 4 * t5 / t20 if p5 and p10 and t20 else D(0)
         )
     ranks = sorted(ranks, key=lambda row: (-row["score"], row["index_code"]))[:20]
-    weighted = []
-    for sector in ranks:
-        code, name = sector["index_code"], sector["index_name"]
-        if refresh:
+
+    if refresh and ranks:
+
+        def _sync_constituent(code, name):
+            _throttle_wait()
+            stocks = [
+                i["thscode"]
+                for i in items(INDEX + "constituents/ths-stock-list", thscode=code)
+                if i.get("thscode")
+            ]
+            if stocks:
+                m.execute("delete from sector_constituents where sector_code=?", [code])
+                m.execute(
+                    "insert or replace into sector_constituents select ?,?,unnest(?::varchar[]),?",
+                    [code, name, stocks, day],
+                )
+
+        failed_sectors: list[tuple[str, str, Exception]] = []
+        for sector in ranks:
+            code, name = sector["index_code"], sector["index_name"]
             try:
-                stocks = [
-                    i["thscode"]
-                    for i in items(INDEX + "constituents/ths-stock-list", thscode=code)
-                    if i.get("thscode")
-                ]
-                if stocks:
-                    m.execute(
-                        "delete from sector_constituents where sector_code=?", [code]
-                    )
-                    m.execute(
-                        "insert or replace into sector_constituents select ?,?,unnest(?::varchar[]),?",
-                        [code, name, stocks, day],
-                    )
+                _sync_constituent(code, name)
             except Exception as exc:
+                failed_sectors.append((code, name, exc))
+
+        for cooldown in tuple(INDEX_RETRY_COOLDOWNS):
+            if not failed_sectors:
+                break
+            if cooldown > 0:
+                time.sleep(cooldown)
+            still_failed: list[tuple[str, str, Exception]] = []
+            for code, name, _prev_exc in failed_sectors:
+                try:
+                    _sync_constituent(code, name)
+                except Exception as exc:
+                    still_failed.append((code, name, exc))
+            failed_sectors = still_failed
+
+        if failed_sectors:
+            for code, _name, exc in failed_sectors:
                 _LOG.warning(
-                    "[eod_sync:indexes] 板块成分股同步降级 code=%s err=%s",
+                    "[eod_sync:indexes] 板块成分股同步降级，回退本地缓存 code=%s err=%s",
                     code,
                     sanitize(f"{type(exc).__name__}: {exc}"),
                 )
+            _LOG.warning(
+                "[eod_sync:indexes] 板块成分股补拉存在降级 day=%s total=%d failed_count=%d",
+                day,
+                len(ranks),
+                len(failed_sectors),
+            )
+
+    weighted = []
+    for sector in ranks:
+        code, name = sector["index_code"], sector["index_name"]
         members = {
             r[0]
             for r in m.execute(
