@@ -8,7 +8,6 @@ from datetime import date, timedelta
 import httpx
 import openpyxl
 import pytest
-from jsonschema import Draft202012Validator
 
 from app import config, db, funnel, main, predict, radar, sentinel
 from app.adapters import radar_sources
@@ -1391,55 +1390,11 @@ def test_ac24_a3_form_validations_rss_isolation_and_xlsx_exports(client):
         assert len(rows_xlsx) >= 2  # Header + >=1 data row
 
 
-def test_openapi_v2_all_70_routes_and_25_radar_schema_validation(client, monkeypatch):
-    # 1. Verify ALL 62 paths / 70 operations in openapi.yaml are registered on FastAPI app.routes
-    registered = {
-        (r.path, next(iter(r.methods - {"HEAD", "OPTIONS"})).lower(), r.operation_id)
-        for r in main.app.routes
-        if r.path.startswith(API)
-    }
-    expected = {
-        (API + path, method.lower(), op["operationId"])
-        for path, ops in main.contract["paths"].items()
-        for method, op in ops.items()
-    }
-    assert len(main.contract["paths"]) == 62
-    assert len(expected) == 70
-    assert expected == registered
-
-    # 2. Schema-validate EVERY ONE of the 25 new V2.0 Radar operations against openapi.yaml
-    def nullable(obj):
-        if isinstance(obj, dict):
-            obj = {k: nullable(v) for k, v in obj.items()}
-            return {"anyOf": [obj, {"type": "null"}]} if obj.get("nullable") else obj
-        if isinstance(obj, list):
-            return [nullable(v) for v in obj]
-        return obj
-
-    parts = nullable(main.contract["components"])
-
-    def call_and_validate(op_id, body=None, query=None, **path_vars):
-        path, method, d = next(
-            (p, m, o)
-            for p, v in main.contract["paths"].items()
-            for m, o in v.items()
-            if o["operationId"] == op_id
-        )
-        res = client.request(
-            method,
-            API + path.format(**path_vars),
-            params=query,
-            json=body,
-        )
-        expected_status = int(next(iter(d["responses"])))
-        assert res.status_code == expected_status, (op_id, res.status_code, res.text)
-        content = d["responses"][str(expected_status)]["content"]
-        if "application/json" not in content:
-            assert res.content.startswith(b"PK")
-            return None
-        schema = content["application/json"]["schema"]
-        Draft202012Validator(schema | dict(components=parts)).validate(res.json())
-        return res.json()["data"]
+def test_openapi_v2_all_70_routes_and_25_radar_schema_validation(
+    runtime_contract, monkeypatch
+):
+    # Retain the original node id for callers. The fixture checks all 75 registered operations.
+    call_and_validate = runtime_contract
 
     with db.market() as m:
         _seed_stock(m, "600219", "600219.SH", "南山铝业", "MAIN", closes=[4.0] * 25)
@@ -1479,6 +1434,19 @@ def test_openapi_v2_all_70_routes_and_25_radar_schema_validation(client, monkeyp
         if latest and latest["id"] == run["id"] and latest["status"] != "RUNNING":
             break
         time.sleep(0.02)
+    with db.db(True) as c:
+        db.insert(
+            c,
+            "radar_commodity_signals",
+            dict(
+                trade_date=DAY,
+                symbol="AL",
+                name="铝",
+                market_source="THS_FUTURES",
+                latest_price="21200.00",
+                unit="元/吨",
+            ),
+        )
     call_and_validate("listRadarCommodities")
     call_and_validate("exportRadarCommodities")
     call_and_validate("listRadarSectorCrowding", query={"windowDays": 120})
@@ -1522,6 +1490,7 @@ def test_openapi_v2_all_70_routes_and_25_radar_schema_validation(client, monkeyp
     call_and_validate("updateRadarRssSource", body={"enabled": False}, rssId=rss["id"])
     call_and_validate("deleteRadarRssSource", rssId=rss["id"])
 
+    runtime_contract.verify("radar")
     # Zero torch in main process
     assert "torch" not in sys.modules
 

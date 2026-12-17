@@ -197,6 +197,9 @@ def record(c, s, p, side, price, mode, reason):
             thscode=p["thscode"],
             name=p["name"],
             match_mode=mode,
+            pick_style=p.get("pick_style", "LURK"),
+            entry_temp_level=p.get("entry_temp_level", "GREEN"),
+            stop_loss_price=p["stop_loss_price"],
             trigger_reason=reason,
             trade_date=today(),
             gross_amount=fee["gross_amount"],
@@ -211,9 +214,89 @@ def record(c, s, p, side, price, mode, reason):
     )
 
 
+def style_stats(trades):
+    out = {}
+    for style in ("LURK", "BREAKOUT"):
+        group = [x for x in trades if x["pick_style"] == style]
+        pnls = [
+            D(v)
+            for x in group
+            if (v := x.get("net_pnl", x.get("realized_net_pnl"))) is not None
+        ]
+        returns = [D(x["return_pct"]) for x in group if x.get("return_pct") is not None]
+        out[style.lower()] = dict(
+            pickStyle=style,
+            totalTrades=len(group),
+            closedTrades=len(pnls),
+            netPnl=money(sum(pnls)),
+            avgReturnPct=money(sum(returns) / len(returns)) if returns else None,
+            **dto(statistics(pnls)),
+        )
+    return out
+
+
+def match_log(c, w, action, reason, **extra):
+    if not one(
+        c,
+        "select 1 from paper_match_logs where code=? and trade_date=? and action=?",
+        w["code"],
+        today(),
+        action,
+    ):
+        insert(
+            c,
+            "paper_match_logs",
+            dict(
+                code=w["code"],
+                name=w["name"],
+                trade_date=today(),
+                pick_style=w["pick_style"],
+                action=action,
+                reason=reason,
+                **extra,
+            ),
+        )
+
+
+def skip_gap(c, w, price, first=True):
+    if w.get("pick_style") != "BREAKOUT":
+        return False
+    if one(
+        c,
+        "select 1 from paper_match_logs where trade_date=? and code=? and action='SKIPPED_GAP_TOO_HIGH'",
+        today(),
+        w["code"],
+    ):
+        return True
+    high = D(w["buy_high"])
+    threshold = D(
+        one(c, "select breakout_gap_abort_pct from v3_engine_settings")[
+            "breakout_gap_abort_pct"
+        ]
+    )
+    limit = D(money(high * (1 + threshold / 100)))
+    if first and price > limit:
+        match_log(
+            c,
+            w,
+            "SKIPPED_GAP_TOO_HIGH",
+            "开盘跳空超过追高上限，今日放弃",
+            open_price=money(price),
+            limit_price=money(limit),
+            gap_pct=money(100 * (price / high - 1)),
+        )
+        return True
+    return False
+
+
 def buy(c, s, w, price, backfill=False):
     temp = funnel.snapshot(c)
-    if temp.get("level", "RED") == "RED" or not w["target_price"] or price <= 0:
+    level = w.get("entry_temp_level") or temp.get("level", "RED")
+    if (
+        (level == "RED" and not w.get("red_trial_mode"))
+        or not w["target_price"]
+        or price <= 0
+    ):
         return
     if one(
         c,
@@ -224,11 +307,24 @@ def buy(c, s, w, price, backfill=False):
     ):
         return
     used = sum(value(p) for p in rows(c, "select * from paper_positions"))
-    room = CAPITAL * D(temp["suggested_pos_max"]) / 100 - used
+    room = (
+        CAPITAL * D(100 if level == "RED" else temp.get("suggested_pos_max", 100)) / 100
+        - used
+    )
+    scale = w.get("position_scale_pct") or 100
+    room = min(room, CAPITAL * D(s["max_single_position_pct"]) * scale / 10000)
     fill = order(s | dict(total_capital=str(CAPITAL)), balance(c), room, price)
     if fill:
         p = {k: w[k] for k in ("code", "name", "thscode", "board", "stop_loss_price")}
-        p.update(fill, buy_date=today(), target_profit_price=w["target_price"])
+        p.update(
+            fill,
+            buy_date=today(),
+            target_profit_price=w["target_price"],
+            pick_style=w.get("pick_style") or "LURK",
+            entry_temp_level=level,
+        )
+        if w.get("pick_style"):
+            match_log(c, w, "FILLED", "进入建议区间，按整手成交")
         record(
             c,
             s,
@@ -236,7 +332,7 @@ def buy(c, s, w, price, backfill=False):
             "BUY",
             price,
             "EOD_BACKFILL" if backfill else "INTRADAY_LIVE",
-            "LOW_BUY",
+            "BREAKOUT_BUY" if p["pick_style"] == "BREAKOUT" else "LOW_BUY",
         )
 
 
@@ -335,7 +431,15 @@ def live(s, watches, quotes, allowed):
             q = quotes.get(w["thscode"])
             if not q:
                 continue
+            first = not one(
+                c,
+                "select 1 from system_job_logs where job_name=? and trade_date=?",
+                "sentinel_heartbeat_" + w["code"],
+                today(),
+            )
             heartbeat(c, w, s["watchlist_poll_interval_sec"])
+            if skip_gap(c, w, D(q[0]), first):
+                continue
             price = D(q[0])
             down, up = limits(w["board"], D(w["latest_close"]))
             if (
@@ -343,7 +447,9 @@ def live(s, watches, quotes, allowed):
                 and w["buy_low"]
                 and w["buy_high"]
                 and w["stop_loss_price"]
-                and D(w["buy_low"]) * D(".985") <= price <= D(w["buy_high"])
+                and D(w["buy_low"]) * (1 if w.get("pick_style") else D(".985"))
+                <= price
+                <= D(w["buy_high"])
                 and down <= price < up
             ):
                 buy(c, s, w, price)
@@ -353,6 +459,7 @@ def overview(c, reset=False):
     if reset:
         c.execute("delete from paper_positions")
         c.execute("delete from paper_trades")
+        c.execute("delete from paper_match_logs")
         c.execute(
             "update daily_nav_snapshots set paper_total_assets='100000.00',paper_return_pct='0.00'"
         )
@@ -400,6 +507,17 @@ def overview(c, reset=False):
     )
     return dict(
         initialCapital=money(CAPITAL),
+        styleStats=style_stats(rows(c, "select * from paper_trades")),
+        showV3ResetHint=bool(
+            one(
+                c,
+                "select 1 from paper_trades where stop_loss_price is null union all select 1 from paper_positions p where not exists(select 1 from paper_match_logs l where l.code=p.code and l.action='FILLED' and l.trade_date=p.buy_date)",
+            )
+        ),
+        recentMatchLogs=[
+            dto(x)
+            for x in rows(c, "select * from paper_match_logs order by id desc limit 20")
+        ],
         cashBalance=money(balance(c)),
         totalAssets=money(assets),
         totalReturnPct=ledger.pct(assets - CAPITAL, CAPITAL),
@@ -421,7 +539,7 @@ def close():
         def bar(th):
             return one(
                 m,
-                "select low,close from daily_bars where thscode=? and trade_date=?",
+                "select open,high,low,close from daily_bars where thscode=? and trade_date=?",
                 th,
                 day,
             )
@@ -442,6 +560,10 @@ def close():
             b = bar(w["thscode"])
             if not b:
                 missing = True
+                continue
+            if skip_gap(c, w, D(str(b["open"]))) or (
+                w.get("pick_style") and D(str(b["high"])) < D(w["buy_mid"])
+            ):
                 continue
             mid = D(w["buy_mid"])
             down, up = limits(w["board"], D(w["latest_close"]))

@@ -610,7 +610,7 @@ def test_shortlist_fundamentals_anti_storm_and_cache(storage, monkeypatch):
 
     assert report1["status"] == "SUCCESS", report1
     assert report1["n0_universe"] == n_stocks
-    assert report1["n2_after_l2"] == 25
+    assert report1["n2_after_l2"] == 35
     assert api_counts["notices"] == funnel.SHORTLIST_LIMIT == 60
     assert api_counts["valuations"] == 1
     assert api_counts["income"] == 6

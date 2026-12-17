@@ -633,6 +633,8 @@ def _ingest_in_subprocess(
     tmp_dir = data_dir / ".duckdb_tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
     timeout_sec = float(os.getenv("MY_STOCK_DUCKDB_INGEST_TIMEOUT_SEC", "300"))
+    if (left := _deadline_remaining()) is not None:
+        timeout_sec = min(timeout_sec, max(0.01, left))
     payload = json.dumps(
         {
             "db_path": str(db_path),
@@ -704,7 +706,9 @@ def download(kind):
             with httpx.stream(
                 "GET",
                 url,
-                timeout=httpx.Timeout(connect=15.0, read=240.0, write=30.0, pool=15.0),
+                timeout=httpx.Timeout(max(0.01, min(15.0, left)))
+                if (left := _deadline_remaining()) is not None
+                else httpx.Timeout(connect=15.0, read=240.0, write=30.0, pool=15.0),
             ) as res:
                 res.raise_for_status()
                 try:
@@ -712,6 +716,8 @@ def download(kind):
                 except TypeError:
                     chunks = res.iter_bytes()
                 for chunk in chunks:
+                    if (left := _deadline_remaining()) is not None and left <= 0:
+                        raise TimeoutError("行情同步超时")
                     f.write(chunk)
             f.flush()
         is_action = kind == "adjustment-factors"
@@ -924,6 +930,13 @@ def news(thscode):
     return sorted(output, key=lambda r: r["publishedAt"], reverse=True)
 
 
+def risk_history(r):
+    try:
+        return json.loads(r["risk_summary"]).get("history", {})
+    except (ValueError, AttributeError, TypeError):
+        return {}
+
+
 def fundamentals(m, codes, day):
     unique_codes = list(dict.fromkeys(c for c in codes if c))
     if not unique_codes:
@@ -946,7 +959,13 @@ def fundamentals(m, codes, day):
 
     profits = {}
 
+    deadline = _current_deadline()
+
     def fetch_income_batch(group):
+        with _request_deadline(deadline):
+            return income(group)
+
+    def income(group):
         try:
             return (
                 True,
@@ -968,7 +987,7 @@ def fundamentals(m, codes, day):
     sem = threading.Semaphore(4)
 
     def fetch_notice_one(code):
-        with sem:
+        with sem, _request_deadline(deadline):
             try:
                 rows_notice = notices(code, day)
                 titles = " ".join(str(n.get("title") or "") for n in rows_notice)
@@ -1034,6 +1053,28 @@ def fundamentals(m, codes, day):
         )
 
     if records:
+        # Preserve the dated safety facts before replacing the latest snapshot.
+        prior = {
+            r["thscode"]: r
+            for r in rows(
+                m,
+                "select * from stock_fundamental_risks where thscode in (select unnest(?::varchar[]))",
+                unique_codes,
+            )
+        }
+        for record in records:
+            if old := prior.get(record[0]):
+                history = risk_history(old)
+                if str(old["updated_at"]) < day:
+                    history[str(old["updated_at"])] = [
+                        old[k]
+                        for k in (
+                            "latest_net_profit",
+                            "has_loss_warning",
+                            "has_regulatory_risk",
+                        )
+                    ]
+                record[7] = json.dumps({"history": history}, separators=(",", ":"))
         m.execute("begin")
         try:
             m.executemany(
@@ -1052,7 +1093,9 @@ def fundamentals(m, codes, day):
 
 def indexes(m, day):
     started_at = time.monotonic()
-    deadline = started_at + float(INDEX_RETRY_BUDGET_SEC)
+    deadline = min(
+        started_at + float(INDEX_RETRY_BUDGET_SEC), _current_deadline() or float("inf")
+    )
     catalog = BROAD.copy()
     for tag, kind in [("industry", "INDUSTRY"), ("cn_concept", "CONCEPT")]:
         try:
@@ -1407,7 +1450,10 @@ def leaders(m, day, hot, refresh=False):
     ranks = sorted(ranks, key=lambda row: (-row["score"], row["index_code"]))[:20]
 
     if refresh and ranks:
-        constituents_deadline = time.monotonic() + float(CONSTITUENTS_SYNC_BUDGET_SEC)
+        constituents_deadline = min(
+            time.monotonic() + float(CONSTITUENTS_SYNC_BUDGET_SEC),
+            _current_deadline() or float("inf"),
+        )
         constituents_budget_hit = False
 
         def _constituents_budget_exceeded() -> bool:

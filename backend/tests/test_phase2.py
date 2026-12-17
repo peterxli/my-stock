@@ -207,7 +207,8 @@ def wait(client, i):
     pytest.fail("回测超时")
 
 
-def test_year(client):
+def test_year(client, monkeypatch):
+    monkeypatch.setattr(config, "llm", lambda *a: pytest.fail("FAST模式禁止外部LLM"))
     history()
     body = dict(mode="FAST_DISCIPLINE", startDate="2025-12-16", endDate="2026-12-15")
     i = client.post(API + "/backtests", json=body).json()["data"]["id"]
@@ -217,11 +218,11 @@ def test_year(client):
         funnel.begin({})
     assert err.value.status == 409
     result = wait(client, i)
-    assert result["status"] == "SUCCESS" and result["totalTrades"] == 21
+    assert result["status"] == "SUCCESS" and result["totalTrades"] == 25
     assert result["progressPct"] == 100 and result["estimatedRemainSec"] == 0
     assert result["winRatePct"] == "100.0" and result["profitLossRatio"] is None
     assert (
-        result["totalReturnPct"] == "11.20"
+        result["totalReturnPct"] == "9.41"
         and result["annualReturnPct"] == result["totalReturnPct"]
     )
     assert (
@@ -231,8 +232,18 @@ def test_year(client):
     path = API + f"/backtests/{i}/trades"
     detail = client.get(path + "?pnlFilter=PROFIT&pageSize=200").json()["data"]
     assert detail["total"] == result["totalTrades"]
-    assert detail["items"][0]["totalFee"] == "30.41"
-    assert detail["items"][0]["netPnl"] == "529.59"
+    print(
+        "AC-31 FAST",
+        result["totalTrades"],
+        result["totalReturnPct"],
+        result["styleStats"],
+    )
+    assert result["styleStats"]["lurk"]["closedTrades"] == 25
+    assert result["styleStats"]["breakout"]["closedTrades"] == 0
+    assert detail["items"][0]["stopLossPrice"] == "9.85"
+    assert detail["items"][0]["pickStyle"] == "LURK"
+    assert detail["items"][0]["totalFee"] == "30.36"
+    assert detail["items"][0]["netPnl"] == "404.64"
     assert all(
         t["buyDate"] < t["sellDate"] and D(t["totalFee"]) > 0 for t in detail["items"]
     )
@@ -274,6 +285,23 @@ def test_ai_cache_asof(client, monkeypatch):
         )
         assert r["status"] == "SUCCESS" and r["totalTrades"] > 0
         assert calls and len(calls) == len(set(calls))
+        path = API + f"/backtests/{r['id']}/trades"
+        records = client.get(path).json()["data"]["items"]
+        assert len(records) == r["totalTrades"] and all(
+            t["stopLossPrice"] for t in records
+        )
+        export = client.get(path + "/export")
+        assert export.status_code == 200
+        book = openpyxl.load_workbook(io.BytesIO(export.content), read_only=True)
+        try:
+            header, *rows = book.active.values
+            assert header[-3:] == ("风格", "入场温度", "止损价")
+            assert len(rows) == len(records) and [x[-1] for x in rows] == [
+                t["stopLossPrice"] for t in records
+            ]
+            print("AC-31 FULL", r["totalTrades"], "Excel", len(rows), rows[0][-3:])
+        finally:
+            book.close()
     with db.market() as m, db.db() as c:
         day = calls[0]
         s = db.settings(c)
@@ -291,6 +319,13 @@ def test_ai_cache_asof(client, monkeypatch):
         )
         assert backtest.signals(m, day, s, True, {}) == baseline
         m.execute("update stock_fundamental_risks set updated_at='2026-12-15'")
+        # A future-only snapshot cannot establish eligibility as of the signal date.
+        assert not backtest.signals(m, day, s, True, {})
+        # A retained as-of safety snapshot restores exactly the original signal.
+        m.execute(
+            "update stock_fundamental_risks set risk_summary=?",
+            ['{"history":{"2025-12-01":[1000,false,false]}}'],
+        )
         assert backtest.signals(m, day, s, True, {}) == baseline
     r = client.post(
         API + "/backtests",
@@ -534,7 +569,12 @@ def test_asof_cache_key_and_rr(storage, monkeypatch):
     with db.market() as m, db.db() as c:
         s = db.settings(c)
         order = backtest.signals(m, day, s, False, {})[0]
-        boundary = D(order["target_profit_price"])
+        boundary = D(order["buy_price"]) + (
+            D(order["buy_price"]) - D(order["stop_loss_price"])
+        ) * D("1.20")
+        assert funnel.raw_rr(
+            D(order["buy_price"]), D(order["stop_loss_price"]), boundary - D(".0001")
+        ) < D("1.20")
         calls = []
 
         def model(stocks, tier):
@@ -546,7 +586,7 @@ def test_asof_cache_key_and_rr(storage, monkeypatch):
                     paths=10,
                     ms=1,
                     points=[dict(lowerBand=1)],
-                    target=boundary - D(".0001"),
+                    target=boundary - D(".01"),
                 )
             }
 

@@ -6,7 +6,9 @@ import json
 import os
 import re
 import resource
+import signal
 import sys
+import threading
 import time
 
 HF_DEFAULT_ENDPOINT = "https://huggingface.co"
@@ -134,6 +136,10 @@ def _load_pretrained(cls, repo_id):
         return cls.from_pretrained(repo_id)
 
 
+def timeout_stock(*_):
+    raise TimeoutError("单票推理超过15秒")
+
+
 def predict(request):
     _is_offline()
     sys.path.insert(0, request["vendor"])
@@ -161,15 +167,31 @@ def predict(request):
     if not 6 <= paths <= 20:
         raise ValueError
     result = {}
+    timed = threading.current_thread() is threading.main_thread() and hasattr(
+        signal, "setitimer"
+    )
+    if timed:
+        previous = signal.signal(signal.SIGALRM, timeout_stock)
     for stock in request["stocks"]:
         start = time.monotonic()
         code = stock["code"]
+        if "progress_fd" in request:
+            os.write(
+                request["progress_fd"],
+                (json.dumps([code, start, None]) + "\n").encode(),
+            )
         result[code] = {"status": "UNAVAILABLE"}
         for device, n in ([("mps", paths), ("mps", paths // 2)] if use_mps else []) + [
             ("cpu", paths)
         ]:
             samples = predictor = None
+            if time.monotonic() - start >= 15:
+                break
             try:
+                if timed:
+                    signal.setitimer(
+                        signal.ITIMER_REAL, max(0.001, 15 - time.monotonic() + start)
+                    )
                 _reset_rope_caches(model, tokenizer)
                 df = pd.DataFrame(stock["bars"]).rename(columns={"turnover": "amount"})
                 x = pd.to_datetime(df.pop("date"))
@@ -209,11 +231,20 @@ def predict(request):
             except Exception as exc:
                 _log_error(code, device, n, exc)
             finally:
+                if timed:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
                 _reset_rope_caches(model, tokenizer)
                 del samples, predictor
                 gc.collect()
                 if use_mps:
                     torch.mps.empty_cache()
+        if "progress_fd" in request:
+            os.write(
+                request["progress_fd"],
+                (json.dumps([code, start, result[code]]) + "\n").encode(),
+            )
+    if timed:
+        signal.signal(signal.SIGALRM, previous)
     return result
 
 

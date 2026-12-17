@@ -191,10 +191,11 @@ def test_ac05(client, storage, monkeypatch):
     result = client.get(API + "/screener/runs/latest").json()["data"]
     assert result["status"] == "SUCCESS", result
     assert result["n4FinalTop"] == 1
-    assert calls == [20]
+    assert calls == [20, 20, 20]
+    assert result["llmCallsUsed"] == 3 and result["llmDegraded"]
     detail = client.get(API + "/stocks/" + CODE + "/detail?bars=60").json()["data"]
     assert len(detail["bars"]) == 60 and detail["bars"][0]["ma60"] == 10
-    assert len(detail["l1Checks"]) == 6 and detail["summarySource"] == "RULE_TEMPLATE"
+    assert len(detail["l1Checks"]) == 9 and detail["summarySource"] == "RULE_TEMPLATE"
     assert len(detail["kronosPoints"]) == 8
     point = detail["kronosPoints"][0]
     assert (
@@ -412,14 +413,14 @@ def test_settings(client, storage, caplog):
 
 
 def test_contract(client):
-    assert main.contract["info"]["version"] == "2.0.0"
+    assert main.contract["info"]["version"] == "3.0.0"
     paths = {
         (r.path, r.operation_id) for r in main.app.routes if r.path.startswith(API)
     }
     assert (
-        len(main.schemas) == 134
-        and len(main.contract["paths"]) == 62
-        and len(paths) == 70
+        len(main.schemas) == 148
+        and len(main.contract["paths"]) == 66
+        and len(paths) == 75
     )
     for path, ops in main.contract["paths"].items():
         for method, op in ops.items():
@@ -450,7 +451,7 @@ def test_db(storage):
             c.execute(
                 "select count(*) from sqlite_master where type='table' and name not like 'sqlite_%'"
             ).fetchone()[0]
-            == 32
+            == 36
         )
     with db.market() as m:
         assert len(m.execute("show tables").fetchall()) == 9
@@ -469,45 +470,13 @@ def test_db(storage):
     assert vendor_resolver.resolve("Financial-API").is_dir()
 
 
-def test_every_operation(client, monkeypatch, storage):
+def test_every_operation(runtime_contract, monkeypatch, storage):
     import time
 
-    from jsonschema import Draft202012Validator
-
-    def nullable(obj):
-        if isinstance(obj, dict):
-            obj = {k: nullable(v) for k, v in obj.items()}
-            return {"anyOf": [obj, {"type": "null"}]} if obj.get("nullable") else obj
-        if isinstance(obj, list):
-            return [nullable(v) for v in obj]
-        return obj
-
-    parts = nullable(main.contract["components"])
-    calls = set()
-
     def call(op, body=None, query=None):
-        path, method, d = next(
-            (p, m, o)
-            for p, v in main.contract["paths"].items()
-            for m, o in v.items()
-            if o["operationId"] == op
+        return runtime_contract(
+            op, body, query, code=CODE, candidateId=1, runId=1, tradeId=1, alertId=1
         )
-        res = client.request(
-            method,
-            API + path.format(code=CODE, candidateId=1, runId=1, tradeId=1, alertId=1),
-            params=query,
-            json=body,
-        )
-        key = next(iter(d["responses"]))
-        assert res.status_code == int(key), (op, res.text)
-        calls.add(op)
-        content = d["responses"][key]["content"]
-        if "application/json" not in content:
-            assert res.content.startswith(b"PK")
-            return
-        schema = content["application/json"]["schema"]
-        Draft202012Validator(schema | dict(components=parts)).validate(res.json())
-        return res.json()["data"]
 
     monkeypatch.setattr(ths, "eastmoney", lambda _: {})
     monkeypatch.setattr(ths, "snapshot", lambda _: {})
@@ -541,6 +510,49 @@ def test_every_operation(client, monkeypatch, storage):
         ):
             break
         time.sleep(0.05)
+    assert call("getBacktestDetail")["status"] == "SUCCESS"
+    with db.db(True) as c:
+        db.insert(
+            c,
+            "backtest_trades",
+            dict(
+                run_id=1,
+                code=CODE,
+                name="样本",
+                buy_date=PREV,
+                buy_price="10",
+                sell_date=DAY,
+                sell_price="11",
+                shares=100,
+                sell_reason="TARGET_PROFIT",
+                total_fee="10.57",
+                net_pnl="89.43",
+                return_pct="8.90",
+                stop_loss_price="9.55",
+            ),
+        )
+        db.insert(
+            c,
+            "paper_trades",
+            dict(
+                code=CODE,
+                thscode=TH,
+                name="样本",
+                side="BUY",
+                match_mode="INTRADAY_LIVE",
+                trigger_reason="BREAKOUT_BUY",
+                trade_date=DAY,
+                price="10",
+                shares=100,
+                gross_amount="1000.00",
+                total_fee="5.01",
+                pick_style="BREAKOUT",
+                entry_temp_level="RED",
+                stop_loss_price="9.55",
+            ),
+        )
+    assert call("listPaperTrades", query={"pickStyle": "BREAKOUT"})["total"] == 1
+    assert call("getPaperOverview")["styleStats"]["breakout"]["totalTrades"] == 1
     for op in [
         "listBacktests",
         "listBacktestTrades",
@@ -557,6 +569,8 @@ def test_every_operation(client, monkeypatch, storage):
         if call("getLatestFunnelRun")["status"] != "RUNNING":
             break
         time.sleep(0.05)
+    assert call("getLatestFunnelRun")["status"] in ("PARTIAL", "SUCCESS")
+    call("getDashboard")
     call("toggleCandidateWatch", {"intradayWatchEnabled": False})
     for op in [
         "listScreenerCandidates",
@@ -582,7 +596,12 @@ def test_every_operation(client, monkeypatch, storage):
     call("setDailyMute", dict(muted=True))
     for op in ["resendAlert", "listAlerts", "exportAlerts"]:
         call(op)
-    assert len(calls) == 45
+    call("getV3Settings")
+    call("updateV3Settings", {"quotaGreen": 6})
+    call("resetV3Settings", {"confirmed": True})
+    call("switchStrategyStyle", {"strategyStyle": "BALANCED"})
+    call("exportPaperTrades", query={"pickStyle": "BREAKOUT"})
+    runtime_contract.verify("core")
 
 
 def test_worker_fallback(storage, monkeypatch):
@@ -768,8 +787,8 @@ def test_eod_public_inputs_and_rr(storage, monkeypatch):
         )
     for target, tier in [
         ("11.60", "TOP_PICK"),
-        ("11.20", "NEAR_MISS"),
-        ("11.39664", "NEAR_MISS"),
+        ("11.20", "TOP_PICK"),
+        ("11.39664", "TOP_PICK"),
     ]:
 
         def predict(stocks, model, target=target):
@@ -801,9 +820,32 @@ def test_eod_public_inputs_and_rr(storage, monkeypatch):
                 c, "select * from funnel_candidates where run_id=?", run["id"]
             )
             assert result["sector_name"] == "食品" and result["tier"] == tier, result
+            print(
+                "EOD",
+                target,
+                result["buy_mid"],
+                result["stop_loss_price"],
+                result["target_price"],
+                result["rr_ratio"],
+            )
+            assert (
+                tuple(
+                    result[k]
+                    for k in ("buy_mid", "stop_loss_price", "target_price", "rr_ratio")
+                )
+                == {
+                    "11.60": ("10.05", "9.71", "13.30", "9.56"),
+                    "11.20": ("9.95", "9.65", "11.20", "4.17"),
+                    "11.39664": ("9.95", "9.65", "11.40", "4.83"),
+                }[target]
+            )
             if target == "11.39664":
+                assert funnel.rr(D(10), D("9.30"), D(target)) == "2.00"
                 assert funnel.raw_rr(D(10), D("9.30"), D(target)) == D("1.9952")
-                assert result["rr_ratio"] == "2.00" and report["n3_after_kronos"] == 0
+                assert (
+                    D(result["rr_ratio"]) >= D("1.20")
+                    and report["n3_after_kronos"] == 1
+                )
             assert report["n4_final_top"] == int(tier == "TOP_PICK")
 
 
