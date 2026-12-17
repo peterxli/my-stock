@@ -202,6 +202,46 @@ def ding(s, title, text):
 
 llm_ok: bool | None = None
 _JSON_FENCE_RE = re.compile(r"```(?:json|JSON)?\s*(.*?)\s*```", re.DOTALL)
+_JSON_WS = " \t\r\n"
+_JSON_DECODE_MAX_ATTEMPTS = 256
+
+
+def _extract_bare_json_object(candidate: str) -> dict | None:
+    last_close = candidate.rfind("}")
+    if last_close == -1:
+        return None
+    decoder = json.JSONDecoder()
+    n = len(candidate)
+    pos = 0
+    attempts = 0
+    while pos < last_close:
+        start = candidate.find("{", pos)
+        if start == -1 or start >= last_close:
+            break
+        nxt = start + 1
+        while nxt < n and candidate[nxt] in _JSON_WS:
+            nxt += 1
+        if nxt >= n or candidate[nxt] not in ('"', "}"):
+            pos = start + 1
+            continue
+        prev = start - 1
+        while prev >= 0 and candidate[prev] in _JSON_WS:
+            prev -= 1
+        if prev >= 0 and candidate[prev] == "{":
+            pos = start + 1
+            continue
+        attempts += 1
+        if attempts > _JSON_DECODE_MAX_ATTEMPTS:
+            break
+        try:
+            parsed, _ = decoder.raw_decode(candidate, start)
+        except (json.JSONDecodeError, RecursionError):
+            pos = start + 1
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+        pos = start + 1
+    return None
 
 
 def extract_json_object(text):
@@ -210,67 +250,68 @@ def extract_json_object(text):
     cleaned = text.strip()
     try:
         parsed = json.loads(cleaned)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         pass
     else:
         if isinstance(parsed, dict):
             return parsed
         raise ValueError("expected json object")
-    for block in _JSON_FENCE_RE.findall(cleaned):
+    non_dict_spans = []
+    for match in _JSON_FENCE_RE.finditer(cleaned):
+        block = match.group(1).strip()
+        if not block:
+            continue
         try:
             parsed = json.loads(block)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            return parsed
-    n = len(cleaned)
-    i = 0
-    while i < n:
-        start = cleaned.find("{", i)
-        if start == -1:
-            break
-        depth = 0
-        in_string = False
-        escape = False
-        for j in range(start, n):
-            ch = cleaned[j]
-            if in_string:
-                if escape:
-                    escape = False
-                elif ch == "\\":
-                    escape = True
-                elif ch == '"':
-                    in_string = False
-            elif ch == '"':
-                in_string = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    try:
-                        parsed = json.loads(cleaned[start : j + 1])
-                    except json.JSONDecodeError:
-                        break
-                    if isinstance(parsed, dict):
-                        return parsed
-                    break
-        i = start + 1
+        except (json.JSONDecodeError, RecursionError):
+            if block.startswith("[") and block.endswith("]"):
+                non_dict_spans.append(match.span())
+                continue
+            extracted = _extract_bare_json_object(block)
+            if extracted is not None:
+                return extracted
+        else:
+            if isinstance(parsed, dict):
+                return parsed
+            non_dict_spans.append(match.span())
+    if non_dict_spans:
+        parts = []
+        cursor = 0
+        for span_start, span_end in non_dict_spans:
+            parts.append(cleaned[cursor:span_start])
+            cursor = span_end
+        parts.append(cleaned[cursor:])
+        remainder = "\n".join(parts).strip()
+        if not remainder:
+            raise ValueError("expected json object")
+        try:
+            parsed = json.loads(remainder)
+        except (json.JSONDecodeError, RecursionError):
+            pass
+        else:
+            if isinstance(parsed, dict):
+                return parsed
+            raise ValueError("expected json object")
+    else:
+        remainder = cleaned
+    extracted = _extract_bare_json_object(remainder)
+    if extracted is not None:
+        return extracted
     raise ValueError("no valid json object found")
 
 
 def llm(s, prompt):
     global llm_ok
+    base_url = (s.get("llm_base_url") or "").strip()
+    model_name = (s.get("llm_model_name") or "").strip()
+    if not base_url or not model_name:
+        raise ValueError("llm unconfigured")
     try:
-        if not s["llm_base_url"] or not s["llm_model_name"]:
-            raise ValueError
         key = token(s, "llm_api_key")
         headers = {"Authorization": "Bearer " + key} if key else {}
-        payload = dict(
-            model=s["llm_model_name"], messages=[dict(role="user", content=prompt)]
-        )
+        payload = dict(model=model_name, messages=[dict(role="user", content=prompt)])
         timeout = min(s["llm_timeout_sec"], 20)
-        base = s["llm_base_url"].rstrip("/")
+        base = base_url.rstrip("/")
         r = httpx.post(
             base + "/chat/completions",
             headers=headers,

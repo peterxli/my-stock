@@ -2,6 +2,8 @@ import json
 import os
 import subprocess
 import sys
+import time
+from contextlib import contextmanager
 
 import httpx
 import pytest
@@ -84,12 +86,82 @@ class KronosPredictor:
     assert output["results"][CODE]["status"] == "OK"
 
 
-@pytest.mark.parametrize("flag", ["1", "true", "TRUE", "  Yes  "])
-def test_kronos_offline_flag_enables_hf_hub_offline(monkeypatch, flag):
+@contextmanager
+def _restore_hf_hub_state():
+    import huggingface_hub
+    import huggingface_hub.constants as hf_constants
+    import huggingface_hub.file_download as hf_file_download
+    import huggingface_hub.utils as hf_utils
+
+    orig_env = os.environ.get("HF_ENDPOINT")
+    orig_const_endpoint = hf_constants.ENDPOINT
+    orig_const_template = hf_constants.HUGGINGFACE_CO_URL_TEMPLATE
+    orig_fd_template = hf_file_download.HUGGINGFACE_CO_URL_TEMPLATE
+    orig_fd_has_endpoint = hasattr(hf_file_download, "ENDPOINT")
+    orig_fd_endpoint = getattr(hf_file_download, "ENDPOINT", None)
+    orig_pkg_has_template = "HUGGINGFACE_CO_URL_TEMPLATE" in huggingface_hub.__dict__
+    orig_pkg_template = huggingface_hub.__dict__.get("HUGGINGFACE_CO_URL_TEMPLATE")
+    hf_api = sys.modules.get("huggingface_hub.hf_api")
+    orig_api_endpoint = getattr(hf_api, "ENDPOINT", None) if hf_api else None
+    api_client = getattr(hf_api, "api", None) if hf_api else None
+    orig_client_endpoint = getattr(api_client, "endpoint", None) if api_client else None
+    try:
+        yield hf_constants, hf_file_download
+    finally:
+        if orig_env is None:
+            os.environ.pop("HF_ENDPOINT", None)
+        else:
+            os.environ["HF_ENDPOINT"] = orig_env
+        hf_constants.ENDPOINT = orig_const_endpoint
+        hf_constants.HUGGINGFACE_CO_URL_TEMPLATE = orig_const_template
+        hf_file_download.HUGGINGFACE_CO_URL_TEMPLATE = orig_fd_template
+        if orig_fd_has_endpoint:
+            hf_file_download.ENDPOINT = orig_fd_endpoint
+        if orig_pkg_has_template:
+            huggingface_hub.HUGGINGFACE_CO_URL_TEMPLATE = orig_pkg_template
+        else:
+            huggingface_hub.__dict__.pop("HUGGINGFACE_CO_URL_TEMPLATE", None)
+        if hf_api is not None:
+            if hasattr(hf_api, "ENDPOINT"):
+                hf_api.ENDPOINT = orig_api_endpoint
+            if api_client is not None and hasattr(api_client, "endpoint"):
+                api_client.endpoint = orig_client_endpoint
+        hf_utils.reset_sessions()
+
+
+@pytest.mark.parametrize("env_name", ["MY_STOCK_HF_OFFLINE", "HF_HUB_OFFLINE"])
+@pytest.mark.parametrize(
+    "flag", ["1", "true", "TRUE", "yes", "YES", "on", "ON", "  Yes  ", "  on  "]
+)
+def test_kronos_offline_flag_enables_hf_hub_offline(monkeypatch, env_name, flag):
     monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
-    monkeypatch.setenv("MY_STOCK_HF_OFFLINE", flag)
+    monkeypatch.delenv("MY_STOCK_HF_OFFLINE", raising=False)
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    monkeypatch.setenv(env_name, flag)
     assert kronos_runner._is_offline() is True
     assert os.environ.get("HF_HUB_OFFLINE") == "1"
+
+    calls = []
+
+    class OfflineModel:
+        @classmethod
+        def from_pretrained(cls, repo_id):
+            calls.append((repo_id, os.environ.get("HF_ENDPOINT")))
+            raise OSError("offline cache miss")
+
+    with pytest.raises(OSError):
+        kronos_runner._load_pretrained(OfflineModel, "NeoQuasar/Kronos-small")
+    assert len(calls) == 1
+    assert os.environ.get("HF_ENDPOINT") is None
+
+
+@pytest.mark.parametrize("env_name", ["MY_STOCK_HF_OFFLINE", "HF_HUB_OFFLINE"])
+@pytest.mark.parametrize("flag", ["0", "false", "no", "off", "", "   "])
+def test_kronos_offline_flag_falsy_values(monkeypatch, env_name, flag):
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.delenv("MY_STOCK_HF_OFFLINE", raising=False)
+    monkeypatch.setenv(env_name, flag)
+    assert kronos_runner._is_offline() is False
 
 
 def test_kronos_runner_subprocess_explicit_offline_mode(storage):
@@ -122,15 +194,13 @@ class KronosPredictor:
 
 
 def test_kronos_load_pretrained_mirror_fallback_and_guards(monkeypatch):
-    import huggingface_hub.constants as hf_constants
-
-    orig_endpoint = hf_constants.ENDPOINT
-    try:
+    with _restore_hf_hub_state() as (hf_constants, hf_file_download):
         # 1. Online mode: first call fails -> switches to hf-mirror and retries once.
         monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
         monkeypatch.delenv("MY_STOCK_HF_OFFLINE", raising=False)
         monkeypatch.delenv("HF_ENDPOINT", raising=False)
-        hf_constants.ENDPOINT = "https://huggingface.co"
+        kronos_runner._apply_hf_endpoint(kronos_runner.HF_DEFAULT_ENDPOINT)
+        monkeypatch.delenv("HF_ENDPOINT", raising=False)
 
         seen = []
 
@@ -142,6 +212,7 @@ def test_kronos_load_pretrained_mirror_fallback_and_guards(monkeypatch):
                         repo_id,
                         os.environ.get("HF_ENDPOINT"),
                         hf_constants.ENDPOINT,
+                        hf_file_download.hf_hub_url(repo_id, "model.safetensors"),
                     )
                 )
                 if len(seen) == 1:
@@ -153,14 +224,23 @@ def test_kronos_load_pretrained_mirror_fallback_and_guards(monkeypatch):
         )
         assert len(seen) == 2
         assert seen[0][1] is None
+        assert (
+            seen[0][3]
+            == "https://huggingface.co/NeoQuasar/Kronos-small/resolve/main/model.safetensors"
+        )
         assert seen[1][1] == "https://hf-mirror.com"
         assert seen[1][2] == "https://hf-mirror.com"
+        assert (
+            seen[1][3]
+            == "https://hf-mirror.com/NeoQuasar/Kronos-small/resolve/main/model.safetensors"
+        )
 
         # 2. Offline mode (MY_STOCK_HF_OFFLINE): no mirror retry.
         monkeypatch.delenv("HF_ENDPOINT", raising=False)
         monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
         monkeypatch.setenv("MY_STOCK_HF_OFFLINE", "yes")
-        hf_constants.ENDPOINT = "https://huggingface.co"
+        kronos_runner._apply_hf_endpoint(kronos_runner.HF_DEFAULT_ENDPOINT)
+        monkeypatch.delenv("HF_ENDPOINT", raising=False)
         offline_calls = []
 
         class OfflineFailModel:
@@ -196,8 +276,206 @@ def test_kronos_load_pretrained_mirror_fallback_and_guards(monkeypatch):
         with pytest.raises(ConnectionError):
             kronos_runner._load_pretrained(MirrorFailModel, "NeoQuasar/Kronos-small")
         assert len(mirror_calls) == 1
-    finally:
-        hf_constants.ENDPOINT = orig_endpoint
+
+
+def test_kronos_load_pretrained_custom_endpoint_and_default_trailing_slash(monkeypatch):
+    with _restore_hf_hub_state() as (_, hf_file_download):
+        monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+        monkeypatch.delenv("MY_STOCK_HF_OFFLINE", raising=False)
+
+        # 1. Explicit custom enterprise HF_ENDPOINT must never be overridden.
+        custom = "https://custom-mirror.internal"
+        kronos_runner._apply_hf_endpoint(custom)
+        monkeypatch.setenv("HF_ENDPOINT", custom)
+        custom_calls = []
+
+        class CustomFailModel:
+            @classmethod
+            def from_pretrained(cls, repo_id):
+                custom_calls.append(os.environ.get("HF_ENDPOINT"))
+                raise ConnectionError("custom mirror unreachable")
+
+        with pytest.raises(ConnectionError):
+            kronos_runner._load_pretrained(CustomFailModel, "NeoQuasar/Kronos-small")
+        assert custom_calls == [custom]
+        assert os.environ.get("HF_ENDPOINT") == custom
+        assert (
+            hf_file_download.hf_hub_url("NeoQuasar/Kronos-small", "model.safetensors")
+            == "https://custom-mirror.internal/NeoQuasar/Kronos-small/resolve/main/model.safetensors"
+        )
+
+        # 2. Explicit default HF_ENDPOINT with trailing slash still falls back to hf-mirror.
+        kronos_runner._apply_hf_endpoint(kronos_runner.HF_DEFAULT_ENDPOINT)
+        monkeypatch.setenv("HF_ENDPOINT", "https://huggingface.co/")
+        default_calls = []
+
+        class DefaultTrailingSlashModel:
+            @classmethod
+            def from_pretrained(cls, repo_id):
+                default_calls.append(
+                    (
+                        os.environ.get("HF_ENDPOINT"),
+                        hf_file_download.hf_hub_url(repo_id, "model.safetensors"),
+                    )
+                )
+                if len(default_calls) == 1:
+                    raise ConnectionError("default hf unreachable")
+                return "LOADED_VIA_MIRROR"
+
+        assert (
+            kronos_runner._load_pretrained(
+                DefaultTrailingSlashModel, "NeoQuasar/Kronos-small"
+            )
+            == "LOADED_VIA_MIRROR"
+        )
+        assert default_calls == [
+            (
+                "https://huggingface.co/",
+                "https://huggingface.co/NeoQuasar/Kronos-small/resolve/main/model.safetensors",
+            ),
+            (
+                "https://hf-mirror.com",
+                "https://hf-mirror.com/NeoQuasar/Kronos-small/resolve/main/model.safetensors",
+            ),
+        ]
+
+
+def test_kronos_load_pretrained_real_hub_mixin_mirror_fallback(tmp_path):
+    script = """
+import io
+import json
+import os
+import sys
+import tempfile
+
+import requests
+import torch
+import huggingface_hub
+from huggingface_hub import PyTorchModelHubMixin
+import huggingface_hub.constants as hf_constants
+import huggingface_hub.file_download as hf_file_download
+import huggingface_hub.utils as hf_utils
+from app.workers import kronos_runner
+
+
+class _DummyHubModel(torch.nn.Module, PyTorchModelHubMixin):
+    def __init__(self, in_features: int = 2, out_features: int = 2):
+        super().__init__()
+        self.linear = torch.nn.Linear(in_features, out_features)
+
+
+orig_env = os.environ.get("HF_ENDPOINT")
+orig_const_endpoint = hf_constants.ENDPOINT
+orig_const_template = hf_constants.HUGGINGFACE_CO_URL_TEMPLATE
+orig_fd_template = hf_file_download.HUGGINGFACE_CO_URL_TEMPLATE
+orig_pkg_has_template = "HUGGINGFACE_CO_URL_TEMPLATE" in huggingface_hub.__dict__
+orig_pkg_template = huggingface_hub.__dict__.get("HUGGINGFACE_CO_URL_TEMPLATE")
+orig_request = requests.Session.request
+hf_api = sys.modules.get("huggingface_hub.hf_api")
+orig_api_endpoint = getattr(hf_api, "ENDPOINT", None) if hf_api else None
+api_client = getattr(hf_api, "api", None) if hf_api else None
+orig_client_endpoint = getattr(api_client, "endpoint", None) if api_client else None
+
+try:
+    with tempfile.TemporaryDirectory() as work_dir:
+        src_dir = os.path.join(work_dir, "src")
+        cache_dir = os.path.join(work_dir, "cache")
+        source_model = _DummyHubModel(2, 2)
+        source_model.save_pretrained(src_dir)
+        payloads = {}
+        for fname in os.listdir(src_dir):
+            with open(os.path.join(src_dir, fname), "rb") as fh:
+                payloads[fname] = fh.read()
+
+        os.environ["HF_HUB_CACHE"] = cache_dir
+        hf_constants.HF_HUB_CACHE = cache_dir
+        hf_file_download.HUGGINGFACE_HUB_CACHE = cache_dir
+
+        recorded = []
+
+        def fake_request(self, method, url, *args, **kwargs):
+            recorded.append((method.upper(), url))
+            if url.startswith("https://huggingface.co/"):
+                raise requests.ConnectionError("simulated hf.co timeout")
+            if url.startswith("https://hf-mirror.com/"):
+                fname = url.rsplit("/", 1)[-1]
+                resp = requests.Response()
+                resp.url = url
+                resp.request = requests.Request(method, url).prepare()
+                if fname in payloads:
+                    body = payloads[fname]
+                    resp.status_code = 200
+                    resp.headers["Content-Length"] = str(len(body))
+                    resp.headers["ETag"] = f'"{fname}-etag"'
+                    resp.headers["X-Repo-Commit"] = "0" * 40
+                    content = b"" if method.upper() == "HEAD" else body
+                    resp.raw = io.BytesIO(content)
+                    resp._content = content
+                else:
+                    resp.status_code = 404
+                    resp.headers["X-Error-Code"] = "EntryNotFound"
+                    resp._content = b"not found"
+                return resp
+            raise AssertionError(f"unexpected url: {url}")
+
+        requests.Session.request = fake_request
+        loaded = kronos_runner._load_pretrained(
+            _DummyHubModel, "NeoQuasar/Kronos-small"
+        )
+        assert isinstance(loaded, _DummyHubModel)
+        assert torch.equal(source_model.linear.weight, loaded.linear.weight)
+        assert (
+            hf_file_download.hf_hub_url("NeoQuasar/Kronos-small", "model.safetensors")
+            == "https://hf-mirror.com/NeoQuasar/Kronos-small/resolve/main/model.safetensors"
+        )
+        primary = [u for _, u in recorded if u.startswith("https://huggingface.co/")]
+        mirror = [u for _, u in recorded if u.startswith("https://hf-mirror.com/")]
+        assert primary, f"expected primary attempts, got {recorded}"
+        assert mirror, f"expected mirror retry attempts, got {recorded}"
+        first_mirror_idx = next(
+            idx for idx, (_, u) in enumerate(recorded) if u.startswith("https://hf-mirror.com/")
+        )
+        assert all(
+            u.startswith("https://hf-mirror.com/")
+            for _, u in recorded[first_mirror_idx:]
+        )
+        print(json.dumps({"primary": len(primary), "mirror": len(mirror)}))
+finally:
+    requests.Session.request = orig_request
+    if orig_env is None:
+        os.environ.pop("HF_ENDPOINT", None)
+    else:
+        os.environ["HF_ENDPOINT"] = orig_env
+    hf_constants.ENDPOINT = orig_const_endpoint
+    hf_constants.HUGGINGFACE_CO_URL_TEMPLATE = orig_const_template
+    hf_file_download.HUGGINGFACE_CO_URL_TEMPLATE = orig_fd_template
+    if orig_pkg_has_template:
+        huggingface_hub.HUGGINGFACE_CO_URL_TEMPLATE = orig_pkg_template
+    else:
+        huggingface_hub.__dict__.pop("HUGGINGFACE_CO_URL_TEMPLATE", None)
+    if hf_api is not None:
+        if hasattr(hf_api, "ENDPOINT"):
+            hf_api.ENDPOINT = orig_api_endpoint
+        if api_client is not None and hasattr(api_client, "endpoint"):
+            api_client.endpoint = orig_client_endpoint
+    hf_utils.reset_sessions()
+"""
+    env = os.environ.copy()
+    for key in ("HF_HUB_OFFLINE", "MY_STOCK_HF_OFFLINE", "HF_ENDPOINT"):
+        env.pop(key, None)
+    env["HF_HUB_CACHE"] = str(tmp_path / "hf_cache")
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=env,
+        check=True,
+    )
+    summary = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert summary["primary"] >= 1
+    assert summary["mirror"] >= 2
+    assert "torch" not in sys.modules
 
 
 def test_kronos_load_pretrained_handles_missing_huggingface_hub(monkeypatch):
@@ -254,6 +532,12 @@ class KronosPredictor:
     )
     output = _run_kronos_subprocess(_runner_request(vendor))
     assert output["results"][CODE]["status"] == "OK"
+
+
+@pytest.mark.parametrize("raw", ["inf", "-inf", "nan", "0", "-5", "", "invalid"])
+def test_predict_timeout_sec_rejects_non_finite_and_non_positive(monkeypatch, raw):
+    monkeypatch.setenv("MY_STOCK_KRONOS_TIMEOUT_SEC", raw)
+    assert predict._timeout_sec() == 360.0
 
 
 def test_predict_env_timeout_and_max_bytes(storage, monkeypatch):
@@ -335,6 +619,18 @@ time.sleep(5)
             '未闭合前缀 { 后面才是 {"k": "v"}',
             {"k": "v"},
         ),
+        (
+            '结果: {"ok": 1}',
+            {"ok": 1},
+        ),
+        (
+            "{}",
+            {},
+        ),
+        (
+            '```json\n[{"a": 1}]\n```\n```json\n{"ok": 1}\n```',
+            {"ok": 1},
+        ),
     ],
 )
 def test_extract_json_object_valid_cases(raw, expected):
@@ -350,6 +646,9 @@ def test_extract_json_object_valid_cases(raw, expected):
         "   \n\t  ",
         "[1, 2, 3]",
         '[{"why_focus": "array_item"}]',
+        '```json\n[{"a": 1}]\n```',
+        '说明：\n```json\n[{"a": 1}]\n```\n结束',
+        "{{{}",
         "完全没有JSON的一段话",
         "{not: valid json}",
         "```json\nnot json\n```",
@@ -358,6 +657,23 @@ def test_extract_json_object_valid_cases(raw, expected):
 def test_extract_json_object_invalid_raises(invalid):
     with pytest.raises(ValueError):
         config.extract_json_object(invalid)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "{" * 200_000,
+        "{" * 200_000 + "}",
+        '{"a":' * 20_000 + "1",
+        '{"a":' * 20_000 + "1}",
+    ],
+)
+def test_extract_json_object_adversarial_fast_and_no_recursion_error(payload):
+    start = time.monotonic()
+    with pytest.raises(ValueError):
+        config.extract_json_object(payload)
+    elapsed = time.monotonic() - start
+    assert elapsed < 0.5, f"extract_json_object took {elapsed:.3f}s"
 
 
 def test_summary_and_news_interpret_with_markdown_fenced_llm(monkeypatch):
@@ -585,3 +901,72 @@ def test_llm_status_tristate_transitions(client, monkeypatch):
     )
     assert config.llm_ok is None
     assert get_statuses() == ("OK", "OK")
+
+
+@pytest.mark.parametrize(
+    ("base_url", "model_name"),
+    [
+        ("http://llm.local", "   "),
+        ("  \t ", "demo-model"),
+        ("   ", " \n "),
+    ],
+)
+def test_llm_whitespace_config_treated_as_unconfigured(
+    client, monkeypatch, base_url, model_name
+):
+    called = []
+
+    def fail_if_called(*args, **kwargs):
+        called.append((args, kwargs))
+        raise AssertionError("httpx.post must not be called when unconfigured")
+
+    monkeypatch.setattr(config.httpx, "post", fail_if_called)
+    s = dict(
+        llm_base_url=base_url,
+        llm_model_name=model_name,
+        llm_timeout_sec=10,
+        llm_api_key_plain="",
+    )
+    assert sentinel.llm_status(s) == "UNCONFIGURED"
+    config.llm_ok = None
+    with pytest.raises(ValueError):
+        config.llm(s, "ping")
+    assert called == []
+    assert config.llm_ok is None
+
+    # Also verify persisted whitespace model name reports UNCONFIGURED via API.
+    if base_url.strip():
+        res = client.put(
+            API + "/settings",
+            json=dict(llmBaseUrl=base_url, llmModelName=model_name),
+        )
+        assert res.status_code == 200
+        assert client.get(API + "/health").json()["data"]["llmStatus"] == "UNCONFIGURED"
+        assert (
+            client.get(API + "/dashboard").json()["data"]["sentinel"]["llmStatus"]
+            == "UNCONFIGURED"
+        )
+
+
+def test_llm_strips_base_url_and_model_name_before_request(monkeypatch):
+    seen = []
+
+    def fake_post(url, headers, json, timeout):
+        seen.append((url, json))
+        return _mock_response(url, 200, {"choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr(config.httpx, "post", fake_post)
+    s = dict(
+        llm_base_url="  http://llm.local/  ",
+        llm_model_name="  demo-model  ",
+        llm_timeout_sec=10,
+        llm_api_key_plain="",
+    )
+    assert sentinel.llm_status(s) == "OK"
+    assert config.llm(s, "hi") == "ok"
+    assert seen == [
+        (
+            "http://llm.local/chat/completions",
+            {"model": "demo-model", "messages": [{"role": "user", "content": "hi"}]},
+        )
+    ]

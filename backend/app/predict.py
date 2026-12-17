@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import subprocess
 import sys
@@ -19,7 +20,9 @@ def _timeout_sec():
         value = float(
             os.getenv("MY_STOCK_KRONOS_TIMEOUT_SEC", str(DEFAULT_TIMEOUT_SEC))
         )
-        return value if value > 0 else float(DEFAULT_TIMEOUT_SEC)
+        return (
+            value if math.isfinite(value) and value > 0 else float(DEFAULT_TIMEOUT_SEC)
+        )
     except ValueError:
         return float(DEFAULT_TIMEOUT_SEC)
 

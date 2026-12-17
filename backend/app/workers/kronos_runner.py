@@ -8,14 +8,65 @@ import resource
 import sys
 import time
 
+HF_DEFAULT_ENDPOINT = "https://huggingface.co"
 HF_MIRROR = "https://hf-mirror.com"
+_ENV_TRUE_VALUES = {"1", "true", "yes", "on"}
 
 
-def _is_offline():
-    if os.getenv("MY_STOCK_HF_OFFLINE", "").strip().lower() in ("1", "true", "yes"):
+def _env_is_true(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in _ENV_TRUE_VALUES
+
+
+def _is_offline() -> bool:
+    if _env_is_true("MY_STOCK_HF_OFFLINE") or _env_is_true("HF_HUB_OFFLINE"):
         os.environ["HF_HUB_OFFLINE"] = "1"
         return True
-    return os.getenv("HF_HUB_OFFLINE", "").strip() == "1"
+    return False
+
+
+def _should_fallback_to_mirror() -> bool:
+    if _is_offline():
+        return False
+    endpoint = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/").lower()
+    return endpoint in ("", HF_DEFAULT_ENDPOINT)
+
+
+def _apply_hf_endpoint(endpoint: str) -> None:
+    target = endpoint.strip().rstrip("/")
+    os.environ["HF_ENDPOINT"] = target
+    template = f"{target}/{{repo_id}}/resolve/{{revision}}/{{filename}}"
+    try:
+        import huggingface_hub
+        import huggingface_hub.constants as hf_constants
+    except ImportError:
+        return
+    hf_constants.ENDPOINT = target
+    hf_constants.HUGGINGFACE_CO_URL_TEMPLATE = template
+    if hasattr(huggingface_hub, "HUGGINGFACE_CO_URL_TEMPLATE"):
+        huggingface_hub.HUGGINGFACE_CO_URL_TEMPLATE = template
+    try:
+        import huggingface_hub.file_download as hf_file_download
+
+        hf_file_download.HUGGINGFACE_CO_URL_TEMPLATE = template
+        if hasattr(hf_file_download, "ENDPOINT"):
+            hf_file_download.ENDPOINT = target
+    except ImportError:
+        pass
+    hf_api = sys.modules.get("huggingface_hub.hf_api")
+    if hf_api is not None:
+        if hasattr(hf_api, "ENDPOINT"):
+            hf_api.ENDPOINT = target
+        api_client = getattr(hf_api, "api", None)
+        if api_client is not None and hasattr(api_client, "endpoint"):
+            api_client.endpoint = target
+    try:
+        import huggingface_hub.utils as hf_utils
+
+        reset_sessions = getattr(hf_utils, "reset_sessions", None)
+        if callable(reset_sessions):
+            reset_sessions()
+    except Exception:
+        pass
 
 
 def _load_pretrained(cls, repo_id):
@@ -23,16 +74,9 @@ def _load_pretrained(cls, repo_id):
     try:
         return cls.from_pretrained(repo_id)
     except Exception:
-        endpoint = os.getenv("HF_ENDPOINT", "").strip().rstrip("/").lower()
-        if offline or endpoint == HF_MIRROR:
+        if offline or not _should_fallback_to_mirror():
             raise
-        os.environ["HF_ENDPOINT"] = HF_MIRROR
-        try:
-            import huggingface_hub.constants as hf_constants
-
-            hf_constants.ENDPOINT = HF_MIRROR
-        except ImportError:
-            pass
+        _apply_hf_endpoint(HF_MIRROR)
         return cls.from_pretrained(repo_id)
 
 
