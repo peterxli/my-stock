@@ -1,20 +1,19 @@
 openapi: 3.1.0
 info:
-  title: 观澜个人 A 股智能盯盘与产业风口雷达平台 (my_stock) REST API
-  version: 2.0.0
+  title: 观澜个人 A 股智能盯盘、产业风口雷达与两级 AI 投委会选股平台 (my_stock) REST API
+  version: 3.0.0
   description: |
-    唯一事实来源（SSOT）。严格对齐 PRD V1.2 与 PRD_V2.0（V2.1 终审拍板版）六大一级菜单：
-    1. 今日作战台（Dashboard + 全球隔夜风向条）
+    唯一事实来源（SSOT）。严格对齐 PRD V1.2、PRD_V2.0（V2.1 终审拍板版）与 PRD_V3.0（两级 AI 投委会·双风格智能选股引擎定稿版）六大一级菜单：
+    1. 今日作战台（Dashboard + 全球隔夜风向条 + V3.0 全天候双风格精选卡片与红灯轻仓试错）
     2. 产业风口雷达（V2.0：全球风向与商品涨价链 / 拥挤度与催化事件流 / 交互式投研推演沙盘）
-    3. 选股与自选池（Screener / Watchlist / Stock Detail + 行业风向与暗雷体检）
-    4. 盯盘警报与钉钉推送（Sentinel / Alerts + 产业雷达克制推送队列）
-    5. 双账本与历史回测（Portfolio / Paper Trading / Backtest）
-    6. 系统配置中心（Settings / Health / Backup + V2.0 国外免 Key 数据源/RSS/6 维度阈值）
-    所有 JSON 字段统一 camelCase。精度与校验契约（延续 v1.0.3 / DO-2026-0008）：
-    - 股票价格类字段（实盘成交价 price、止损价 stopLossPrice、止盈价 targetProfitPrice、自选自定义价位 customBuyLow/customBuyHigh/customStopLoss/customTargetPrice 及持仓含税成本均价 avgCostInclFee）支持 1~4 位小数（0.0001 元精度，格式 ^[0-9]{1,14}(?:\.[0-9]{1,4})?$，返回保留 2~4 位有效小数，绝不截断第 4 位小数）；
-    - 金额/税费/盈亏/本金类字段（totalCapital、totalFeeOverride、grossAmount、commission、transferFee、stampDuty、totalFee、realizedNetPnl）维持人民币「分」级 2 位小数精度（0.01 元，兼容既有 AC-01~AC-15 全部算例）；
+    3. 选股与自选池（V3.0：5 步透明选股漏斗、三档作战风格毫秒级即时切换、双风格每日精选、35 强与 AI 审评轨迹透明表、自选观察体检与单股 AI 投委会档案）
+    4. 盯盘警报与钉钉推送（Sentinel / Alerts + V3.0 双风格简报 + 产业雷达克制推送队列）
+    5. 双账本与历史回测（V1.0 实盘账本零回归 + V3.0 10 万双风格模拟验钞仓 + V3.0 双模式历史回测器）
+    6. 系统配置中心（Settings / Health / Backup + V2.0 风口雷达配置 + V3.0 两级 AI 投委会与双风格引擎配置）
+    所有 JSON 字段统一 camelCase，100% 向后兼容 V1.0/V2.0 全部 70 既有操作。精度与校验契约：
+    - 股票价格类字段支持 1~4 位小数（0.0001 元精度，返回保留 2~4 位有效小数）；
+    - 金额/税费/盈亏/本金类字段维持人民币「分」级 2 位小数精度（0.01 元）；
     - 外部密钥字段仅支持只写更新与前4后4脱敏预览（严禁明文回显）。
-    - V2.0 严格遵守解耦红线：不改动任何 V1.0 既有路径与响应结构，全部 V2.0 能力以新增 /radar/* 路径与非破坏性可选字段扩展。
 servers:
   - url: /api/v1
     description: 同源内网托管路径（WireGuard / 局域网，默认端口 8686）
@@ -148,6 +147,22 @@ paths:
         - name: minRrOnly
           in: query
           schema: { type: boolean, default: false }
+        - name: pickStyles
+          in: query
+          description: V3.0 逗号分隔风格多选：LURK,BREAKOUT,WATCHING
+          schema: { type: string }
+        - name: stageStatuses
+          in: query
+          description: V3.0 逗号分隔流转状态多选：FINAL_SELECTED,FINAL_ELIMINATED,VETOED,PRELIMINARY_ELIMINATED,LOW_RR,SECTOR_CAP_REPLACED,WATCHLIST_ONLY
+          schema: { type: string }
+        - name: catalystOnly
+          in: query
+          description: V3.0 仅看命中 V2.0 催化标的
+          schema: { type: boolean, default: false }
+        - name: wideNetOnly
+          in: query
+          description: V3.0 仅看 Stage 1 宽网 35 强（不含独立自选观察）
+          schema: { type: boolean, default: false }
         - name: page
           in: query
           schema: { type: integer, minimum: 1, default: 1 }
@@ -165,7 +180,7 @@ paths:
   /screener/candidates/export:
     get:
       tags: [Screener]
-      summary: 导出当前筛选条件下的精选候选池为 Excel (.xlsx)
+      summary: 导出当前筛选条件下的精选候选池或 35 强审评轨迹为 Excel (.xlsx)
       operationId: exportScreenerCandidates
       parameters:
         - name: tradeDate
@@ -186,6 +201,18 @@ paths:
         - name: minRrOnly
           in: query
           schema: { type: boolean, default: false }
+        - name: pickStyles
+          in: query
+          schema: { type: string }
+        - name: stageStatuses
+          in: query
+          schema: { type: string }
+        - name: catalystOnly
+          in: query
+          schema: { type: boolean, default: false }
+        - name: wideNetOnly
+          in: query
+          schema: { type: boolean, default: false }
       responses:
         '200':
           description: Excel 文件流
@@ -194,6 +221,80 @@ paths:
               schema:
                 type: string
                 format: binary
+
+  /screener/style:
+    post:
+      tags: [Screener]
+      summary: V3.0 切换三档作战风格并基于当日 35 强/Kronos/AI 终审记录毫秒级即时重算（0 额外 LLM 调用）
+      operationId: switchStrategyStyle
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StrategyStyleSwitchRequest'
+      responses:
+        '200':
+          description: 风格切换与即时重算结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StrategyStyleSwitchApiResponse'
+
+  /screener/v3/settings:
+    get:
+      tags: [Screener]
+      summary: V3.0 获取两级 AI 投委会与双风格引擎配置
+      operationId: getV3Settings
+      responses:
+        '200':
+          description: V3.0 引擎配置
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V3EngineSettingsApiResponse'
+    put:
+      tags: [Screener]
+      summary: V3.0 更新两级 AI 投委会与双风格引擎配置（含附录 A.3 完整表单校验）
+      operationId: updateV3Settings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/V3EngineSettingsUpdateRequest'
+      responses:
+        '200':
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V3EngineSettingsApiResponse'
+        '400':
+          description: 表单参数校验失败
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /screener/v3/settings/reset:
+    post:
+      tags: [Screener]
+      summary: V3.0 恢复两级 AI 投委会与双风格引擎推荐默认值
+      operationId: resetV3Settings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfirmActionRequest'
+      responses:
+        '200':
+          description: 恢复默认值成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/V3EngineSettingsApiResponse'
 
   /screener/candidates/{candidateId}/watch-toggle:
     patch:
@@ -706,9 +807,13 @@ paths:
   /paper/trades:
     get:
       tags: [Paper]
-      summary: 分页查询 10 万模拟仓自动交割明细
+      summary: 分页查询 10 万模拟仓自动交割明细（支持 V3.0 按风格筛选）
       operationId: listPaperTrades
       parameters:
+        - name: pickStyle
+          in: query
+          description: V3.0 按选股风格筛选：LURK | BREAKOUT
+          schema: { type: string, enum: [LURK, BREAKOUT] }
         - name: page
           in: query
           schema: { type: integer, minimum: 1, default: 1 }
@@ -722,6 +827,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PaperTradePageApiResponse'
+
+  /paper/trades/export:
+    get:
+      tags: [Paper]
+      summary: V3.0 导出 10 万模拟仓自动交割明细为 Excel (.xlsx)
+      operationId: exportPaperTrades
+      parameters:
+        - name: pickStyle
+          in: query
+          schema: { type: string, enum: [LURK, BREAKOUT] }
+      responses:
+        '200':
+          description: Excel 文件流
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
 
   /paper/reset:
     post:
@@ -1781,6 +1904,41 @@ components:
         plainTomorrowPlan: { type: string }
         intradayWatchEnabled: { type: boolean }
         removedFromToday: { type: boolean }
+        pickStyle: { $ref: '#/components/schemas/PickStyle' }
+        initialStyle: { $ref: '#/components/schemas/PickStyle' }
+        stageStatus: { $ref: '#/components/schemas/V3StageStatus' }
+        stageReason: { type: string }
+        inWideNet: { type: boolean }
+        passedPreliminary: { type: boolean }
+        sLurk: { type: number }
+        sBreak: { type: number }
+        sTrack: { type: number }
+        sKronos: { type: number }
+        sAi: { type: number, nullable: true }
+        sFinal: { type: number }
+        kronosP20: { type: string, nullable: true }
+        kronosP50: { type: string, nullable: true }
+        kronosP80: { type: string, nullable: true }
+        techSupportPrice: { type: string, nullable: true }
+        stopAnchorSource: { type: string }
+        targetFormulaNote: { type: string }
+        sectorCrowdingStage: { type: string }
+        catalystMatched: { type: boolean }
+        catalystSummary: { type: string }
+        preliminaryReason: { type: string }
+        aiVeto: { type: boolean }
+        aiVetoReason: { type: string }
+        aiCoreLogic: { type: string }
+        aiRiskAudit: { type: string }
+        noticeTitles:
+          type: array
+          items: { type: string }
+        noticeMissing: { type: boolean }
+        redTrialMode: { type: boolean }
+        positionScalePct: { type: integer }
+        scoreBreakdown:
+          type: object
+          additionalProperties: true
 
     CandidateApiResponse:
       type: object
@@ -1817,6 +1975,12 @@ components:
           anyOf:
             - $ref: '#/components/schemas/RadarMacroSummaryDto'
             - type: 'null'
+        activeStyle: { $ref: '#/components/schemas/StrategyStyle' }
+        redTrialBanner: { type: string, nullable: true }
+        latestRunSummary:
+          anyOf:
+            - $ref: '#/components/schemas/V3DashboardRunSummaryDto'
+            - type: 'null'
 
     DashboardApiResponse:
       type: object
@@ -1848,6 +2012,7 @@ components:
       properties:
         syncMarketData: { type: boolean, default: true }
         tradeDate: { type: string, format: date, nullable: true }
+        strategyStyle: { $ref: '#/components/schemas/StrategyStyle' }
 
     FunnelRunDto:
       type: object
@@ -1872,6 +2037,19 @@ components:
         errorMessage: { type: string, nullable: true }
         startedAt: { type: string }
         finishedAt: { type: string, nullable: true }
+        engineVersion: { type: string }
+        activeStyle: { $ref: '#/components/schemas/StrategyStyle' }
+        n1BoardSafe: { type: integer }
+        n2WideNet: { type: integer }
+        n3Preliminary: { type: integer }
+        n4FinalSelected: { type: integer }
+        llmCallsUsed: { type: integer }
+        llmCallsBudget: { type: integer }
+        llmDegradedReason: { type: string }
+        vetoCount: { type: integer }
+        sectorCapReplacedCount: { type: integer }
+        hallucinationDroppedCount: { type: integer }
+        recalculatedAt: { type: string, nullable: true }
 
     FunnelRunApiResponse:
       type: object
@@ -1923,6 +2101,41 @@ components:
       properties:
         intradayWatchEnabled: { type: boolean }
         removedFromToday: { type: boolean }
+        pickStyle: { $ref: '#/components/schemas/PickStyle' }
+        initialStyle: { $ref: '#/components/schemas/PickStyle' }
+        stageStatus: { $ref: '#/components/schemas/V3StageStatus' }
+        stageReason: { type: string }
+        inWideNet: { type: boolean }
+        passedPreliminary: { type: boolean }
+        sLurk: { type: number }
+        sBreak: { type: number }
+        sTrack: { type: number }
+        sKronos: { type: number }
+        sAi: { type: number, nullable: true }
+        sFinal: { type: number }
+        kronosP20: { type: string, nullable: true }
+        kronosP50: { type: string, nullable: true }
+        kronosP80: { type: string, nullable: true }
+        techSupportPrice: { type: string, nullable: true }
+        stopAnchorSource: { type: string }
+        targetFormulaNote: { type: string }
+        sectorCrowdingStage: { type: string }
+        catalystMatched: { type: boolean }
+        catalystSummary: { type: string }
+        preliminaryReason: { type: string }
+        aiVeto: { type: boolean }
+        aiVetoReason: { type: string }
+        aiCoreLogic: { type: string }
+        aiRiskAudit: { type: string }
+        noticeTitles:
+          type: array
+          items: { type: string }
+        noticeMissing: { type: boolean }
+        redTrialMode: { type: boolean }
+        positionScalePct: { type: integer }
+        scoreBreakdown:
+          type: object
+          additionalProperties: true
 
     L1CheckRuleItem:
       type: object
@@ -2047,6 +2260,17 @@ components:
         newsList:
           type: array
           items: { $ref: '#/components/schemas/StockNewsItemDto' }
+        pickStyle: { $ref: '#/components/schemas/PickStyle' }
+        stopAnchorSource: { type: string }
+        targetFormulaNote: { type: string }
+        kronosP20: { type: string, nullable: true }
+        kronosP50: { type: string, nullable: true }
+        kronosP80: { type: string, nullable: true }
+        techSupportPrice: { type: string, nullable: true }
+        aiCommitteeArchive:
+          anyOf:
+            - $ref: '#/components/schemas/AiCommitteeArchiveDto'
+            - type: 'null'
 
     StockDetailApiResponse:
       type: object
@@ -2354,6 +2578,8 @@ components:
         trailingActivated: { type: boolean }
         trailingStopPrice: { type: string, nullable: true }
         pendingLimitDownSell: { type: boolean }
+        pickStyle: { $ref: '#/components/schemas/PickStyle' }
+        entryTempLevel: { $ref: '#/components/schemas/TemperatureLevel' }
 
     PaperOverviewDto:
       type: object
@@ -2373,6 +2599,14 @@ components:
         navCurve:
           type: array
           items: { $ref: '#/components/schemas/NavComparePointDto' }
+        styleStats:
+          anyOf:
+            - $ref: '#/components/schemas/DualStyleStatsDto'
+            - type: 'null'
+        recentMatchLogs:
+          type: array
+          items: { $ref: '#/components/schemas/PaperMatchLogDto' }
+        showV3ResetHint: { type: boolean }
 
     PaperOverviewApiResponse:
       type: object
@@ -2400,6 +2634,9 @@ components:
         totalFee: { type: string }
         realizedNetPnl: { type: string, nullable: true }
         returnPct: { type: string, nullable: true }
+        pickStyle: { $ref: '#/components/schemas/PickStyle' }
+        entryTempLevel: { $ref: '#/components/schemas/TemperatureLevel' }
+        stopLossPrice: { type: string, nullable: true }
 
     PaperTradePageDto:
       type: object
@@ -2446,6 +2683,10 @@ components:
         trailingDrawdownPct: { type: string, default: '3.00' }
         timeStopTradingDays: { type: integer, default: 10 }
         enableTemperatureGate: { type: boolean, default: true }
+        strategyStyle: { $ref: '#/components/schemas/StrategyStyle' }
+        stopCorridorMinPct: { type: string, default: '3.0' }
+        stopCorridorMaxPct: { type: string, default: '8.0' }
+        enableRedTrial: { type: boolean, default: true }
 
     BacktestCurvePointDto:
       type: object
@@ -2479,6 +2720,11 @@ components:
         errorMessage: { type: string, nullable: true }
         startedAt: { type: string }
         finishedAt: { type: string, nullable: true }
+        strategyStyle: { $ref: '#/components/schemas/StrategyStyle' }
+        styleStats:
+          anyOf:
+            - $ref: '#/components/schemas/DualStyleStatsDto'
+            - type: 'null'
 
     BacktestRunApiResponse:
       type: object
@@ -2525,6 +2771,9 @@ components:
         totalFee: { type: string }
         netPnl: { type: string }
         returnPct: { type: string }
+        pickStyle: { $ref: '#/components/schemas/PickStyle' }
+        entryTempLevel: { $ref: '#/components/schemas/TemperatureLevel' }
+        stopLossPrice: { type: string, nullable: true }
 
     BacktestTradePageDto:
       type: object
@@ -3462,3 +3711,198 @@ components:
             latencyMs: { type: integer }
             message: { type: string }
             sampleCount: { type: integer }
+
+    # =========================================================================
+    # V3.0 两级 AI 投委会与双风格智能选股引擎契约模型
+    # =========================================================================
+    StrategyStyle:
+      type: string
+      enum: [CONSERVATIVE, BALANCED, AGGRESSIVE]
+
+    PickStyle:
+      type: string
+      enum: [LURK, BREAKOUT, WATCHING]
+
+    V3StageStatus:
+      type: string
+      enum:
+        - FINAL_SELECTED
+        - FINAL_ELIMINATED
+        - VETOED
+        - PRELIMINARY_ELIMINATED
+        - LOW_RR
+        - SECTOR_CAP_REPLACED
+        - WATCHLIST_ONLY
+
+    V3EngineSettingsDto:
+      type: object
+      required:
+        - strategyStyle
+        - quotaGreen
+        - quotaYellow
+        - quotaRed
+        - redPositionScalePct
+        - wideNetSize
+        - stopCorridorMinPct
+        - stopCorridorMaxPct
+        - breakoutP80WeightPct
+        - minRrBalanced
+        - minRrConservative
+        - minRrAggressive
+        - maxLlmCallsPerRun
+        - maxPerSector
+        - breakoutGapAbortPct
+        - updatedAt
+      properties:
+        strategyStyle: { $ref: '#/components/schemas/StrategyStyle' }
+        quotaGreen: { type: integer, minimum: 2, maximum: 6 }
+        quotaYellow: { type: integer, minimum: 1, maximum: 5 }
+        quotaRed: { type: integer, minimum: 0, maximum: 2 }
+        redPositionScalePct: { type: integer, minimum: 20, maximum: 60 }
+        wideNetSize: { type: integer, minimum: 20, maximum: 50 }
+        stopCorridorMinPct: { type: string }
+        stopCorridorMaxPct: { type: string }
+        breakoutP80WeightPct: { type: integer, minimum: 0, maximum: 80 }
+        minRrBalanced: { type: string }
+        minRrConservative: { type: string }
+        minRrAggressive: { type: string }
+        maxLlmCallsPerRun: { type: integer, minimum: 4, maximum: 15 }
+        maxPerSector: { type: integer, minimum: 1, maximum: 3 }
+        breakoutGapAbortPct: { type: string }
+        updatedAt: { type: string }
+
+    V3EngineSettingsUpdateRequest:
+      type: object
+      properties:
+        strategyStyle: { $ref: '#/components/schemas/StrategyStyle' }
+        quotaGreen: { type: integer, minimum: 2, maximum: 6 }
+        quotaYellow: { type: integer, minimum: 1, maximum: 5 }
+        quotaRed: { type: integer, minimum: 0, maximum: 2 }
+        redPositionScalePct: { type: integer, minimum: 20, maximum: 60 }
+        wideNetSize: { type: integer, minimum: 20, maximum: 50 }
+        stopCorridorMinPct: { type: string }
+        stopCorridorMaxPct: { type: string }
+        breakoutP80WeightPct: { type: integer, minimum: 0, maximum: 80 }
+        minRrBalanced: { type: string }
+        minRrConservative: { type: string }
+        minRrAggressive: { type: string }
+        maxLlmCallsPerRun: { type: integer, minimum: 4, maximum: 15 }
+        maxPerSector: { type: integer, minimum: 1, maximum: 3 }
+        breakoutGapAbortPct: { type: string }
+
+    V3EngineSettingsApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/V3EngineSettingsDto' }
+
+    StrategyStyleSwitchRequest:
+      type: object
+      required: [strategyStyle]
+      properties:
+        strategyStyle: { $ref: '#/components/schemas/StrategyStyle' }
+        recalculateNow: { type: boolean, default: true }
+
+    StrategyStyleSwitchDto:
+      type: object
+      required: [strategyStyle, recalculated, llmCallsUsed, message, topCandidates]
+      properties:
+        strategyStyle: { $ref: '#/components/schemas/StrategyStyle' }
+        recalculated: { type: boolean }
+        llmCallsUsed: { type: integer }
+        message: { type: string }
+        run:
+          anyOf:
+            - $ref: '#/components/schemas/FunnelRunDto'
+            - type: 'null'
+        topCandidates:
+          type: array
+          items: { $ref: '#/components/schemas/CandidateDto' }
+
+    StrategyStyleSwitchApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/StrategyStyleSwitchDto' }
+
+    V3DashboardRunSummaryDto:
+      type: object
+      required: [runId, tradeDate, activeStyle, n0Universe, n1BoardSafe, n2WideNet, n3Preliminary, n4FinalSelected, llmCallsUsed, llmDegraded, quotaLabel]
+      properties:
+        runId: { type: integer }
+        tradeDate: { type: string, format: date }
+        activeStyle: { $ref: '#/components/schemas/StrategyStyle' }
+        n0Universe: { type: integer }
+        n1BoardSafe: { type: integer }
+        n2WideNet: { type: integer }
+        n3Preliminary: { type: integer }
+        n4FinalSelected: { type: integer }
+        llmCallsUsed: { type: integer }
+        llmDegraded: { type: boolean }
+        quotaLabel: { type: string }
+
+    AiCommitteeArchiveDto:
+      type: object
+      required: [runId, tradeDate, stageStatus, stageReason, initialStyle, finalStyle, sTrack, sKronos, sFinal, aiVeto, aiVetoReason, aiCoreLogic, aiRiskAudit, noticeTitles, noticeMissing]
+      properties:
+        runId: { type: integer }
+        tradeDate: { type: string, format: date }
+        stageStatus: { $ref: '#/components/schemas/V3StageStatus' }
+        stageReason: { type: string }
+        initialStyle: { $ref: '#/components/schemas/PickStyle' }
+        finalStyle: { $ref: '#/components/schemas/PickStyle' }
+        sTrack: { type: number }
+        sKronos: { type: number }
+        sAi: { type: number, nullable: true }
+        sFinal: { type: number }
+        aiVeto: { type: boolean }
+        aiVetoReason: { type: string }
+        aiCoreLogic: { type: string }
+        aiRiskAudit: { type: string }
+        noticeTitles:
+          type: array
+          items: { type: string }
+        noticeMissing: { type: boolean }
+        preliminaryReason: { type: string }
+        catalystSummary: { type: string }
+
+    StyleMetricDto:
+      type: object
+      required: [pickStyle, totalTrades, closedTrades, netPnl]
+      properties:
+        pickStyle: { type: string, enum: [LURK, BREAKOUT] }
+        totalTrades: { type: integer }
+        closedTrades: { type: integer }
+        winRatePct: { type: string, nullable: true }
+        profitLossRatio: { type: string, nullable: true }
+        netPnl: { type: string }
+        avgReturnPct: { type: string, nullable: true }
+
+    DualStyleStatsDto:
+      type: object
+      required: [lurk, breakout]
+      properties:
+        lurk: { $ref: '#/components/schemas/StyleMetricDto' }
+        breakout: { $ref: '#/components/schemas/StyleMetricDto' }
+
+    PaperMatchLogDto:
+      type: object
+      required: [id, tradeDate, code, name, pickStyle, action, reason, createdAt]
+      properties:
+        id: { type: integer }
+        tradeDate: { type: string, format: date }
+        code: { type: string }
+        name: { type: string }
+        pickStyle: { type: string, enum: [LURK, BREAKOUT] }
+        action: { type: string, enum: [FILLED, SKIPPED_GAP_TOO_HIGH, SKIPPED_LIMIT_UP, SKIPPED_NO_CASH, SKIPPED_RED_CAP] }
+        openPrice: { type: string, nullable: true }
+        limitPrice: { type: string, nullable: true }
+        gapPct: { type: string, nullable: true }
+        reason: { type: string }
+        createdAt: { type: string }

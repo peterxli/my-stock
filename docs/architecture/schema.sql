@@ -328,6 +328,8 @@ CREATE TABLE IF NOT EXISTS paper_positions (
     trailing_stop_price     TEXT    NULL,
     pending_limit_down_sell INTEGER NOT NULL DEFAULT 0,                -- 跌停封死待次日开板卖出标志
     latest_price            TEXT    NULL,
+    pick_style              TEXT    NOT NULL DEFAULT 'LURK',           -- V3.0: 'LURK' | 'BREAKOUT'
+    entry_temp_level        TEXT    NOT NULL DEFAULT 'GREEN',          -- V3.0: 'GREEN' | 'YELLOW' | 'RED'
     updated_at              TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
@@ -339,7 +341,7 @@ CREATE TABLE IF NOT EXISTS paper_trades (
     name                TEXT    NOT NULL,
     side                TEXT    NOT NULL CHECK (side IN ('BUY', 'SELL')),
     match_mode          TEXT    NOT NULL CHECK (match_mode IN ('INTRADAY_LIVE', 'EOD_BACKFILL', 'LIMIT_DOWN_NEXT_OPEN')),
-    trigger_reason      TEXT    NOT NULL,                              -- LOW_BUY | STOP_LOSS | TARGET_PROFIT | TRAILING_STOP | TIME_STOP
+    trigger_reason      TEXT    NOT NULL,                              -- LOW_BUY | BREAKOUT_BUY | STOP_LOSS | TARGET_PROFIT | TRAILING_STOP | TIME_STOP
     trade_date          TEXT    NOT NULL,
     price               TEXT    NOT NULL,
     shares              INTEGER NOT NULL,
@@ -347,6 +349,9 @@ CREATE TABLE IF NOT EXISTS paper_trades (
     total_fee           TEXT    NOT NULL,
     realized_net_pnl    TEXT    NULL,
     return_pct          TEXT    NULL,
+    pick_style          TEXT    NOT NULL DEFAULT 'LURK',               -- V3.0: 'LURK' | 'BREAKOUT'
+    entry_temp_level    TEXT    NOT NULL DEFAULT 'GREEN',              -- V3.0: 'GREEN' | 'YELLOW' | 'RED'
+    stop_loss_price     TEXT    NULL,                                  -- V3.0: 动态支撑止损价
     created_at          TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 CREATE INDEX IF NOT EXISTS idx_paper_trades_date ON paper_trades(trade_date DESC, id DESC);
@@ -414,6 +419,8 @@ CREATE TABLE IF NOT EXISTS backtest_runs (
     max_drawdown_pct    TEXT    NULL,
     total_trades        INTEGER NOT NULL DEFAULT 0,
     equity_curve_json   TEXT    NOT NULL DEFAULT '[]',                 -- [{date, strategyNav, hs300Nav, drawdownPct}]
+    strategy_style      TEXT    NOT NULL DEFAULT 'BALANCED',           -- V3.0: CONSERVATIVE | BALANCED | AGGRESSIVE
+    style_stats_json    TEXT    NOT NULL DEFAULT '{}',                 -- V3.0: {lurk:{...}, breakout:{...}}
     error_message       TEXT    NULL,
     started_at          TEXT    NOT NULL,
     finished_at         TEXT    NULL
@@ -432,7 +439,10 @@ CREATE TABLE IF NOT EXISTS backtest_trades (
     sell_reason     TEXT    NOT NULL,
     total_fee       TEXT    NOT NULL,
     net_pnl         TEXT    NOT NULL,
-    return_pct      TEXT    NOT NULL
+    return_pct      TEXT    NOT NULL,
+    pick_style      TEXT    NOT NULL DEFAULT 'LURK',                   -- V3.0: LURK | BREAKOUT
+    entry_temp_level TEXT   NOT NULL DEFAULT 'GREEN',                  -- V3.0: GREEN | YELLOW | RED
+    stop_loss_price TEXT    NULL                                       -- V3.0: 动态支撑止损价
 );
 CREATE INDEX IF NOT EXISTS idx_backtest_trades_run ON backtest_trades(run_id, id ASC);
 
@@ -702,6 +712,118 @@ INSERT OR IGNORE INTO radar_rss_sources (name, url, category, is_preset, enabled
     ('NVIDIA 官方博客', 'https://blogs.nvidia.com/feed/', 'TECH_GIANT', 1, 1),
     ('OpenAI 官方新闻', 'https://openai.com/news/rss.xml', 'TECH_GIANT', 1, 1),
     ('AMD 官方新闻室', 'https://ir.amd.com/rss/news-releases.xml', 'TECH_GIANT', 1, 1);
+
+
+-- =============================================================================
+-- PART 1C: V3.0 两级 AI 投委会·双风格智能选股引擎 SQLite OLTP 增量表（Expand-Only，100% 无损兼容既有库）
+-- 注意：对已存在的线上 app.sqlite，应用启动 init() 须以 PRAGMA table_info 幂等补齐
+--       paper_positions / paper_trades / backtest_runs / backtest_trades 的 V3.0 新增列。
+-- =============================================================================
+
+-- 32. V3.0 两级 AI 投委会与双风格引擎配置表（单行 id=1，与 system_settings 物理隔离）
+CREATE TABLE IF NOT EXISTS v3_engine_settings (
+    id                      INTEGER PRIMARY KEY CHECK (id = 1),
+    strategy_style          TEXT    NOT NULL DEFAULT 'BALANCED' CHECK (strategy_style IN ('CONSERVATIVE', 'BALANCED', 'AGGRESSIVE')),
+    quota_green             INTEGER NOT NULL DEFAULT 5 CHECK (quota_green BETWEEN 2 AND 6),
+    quota_yellow            INTEGER NOT NULL DEFAULT 4 CHECK (quota_yellow BETWEEN 1 AND 5),
+    quota_red               INTEGER NOT NULL DEFAULT 2 CHECK (quota_red BETWEEN 0 AND 2),
+    red_position_scale_pct  INTEGER NOT NULL DEFAULT 50 CHECK (red_position_scale_pct BETWEEN 20 AND 60),
+    wide_net_size           INTEGER NOT NULL DEFAULT 35 CHECK (wide_net_size BETWEEN 20 AND 50),
+    stop_corridor_min_pct   TEXT    NOT NULL DEFAULT '3.0',
+    stop_corridor_max_pct   TEXT    NOT NULL DEFAULT '8.0',
+    breakout_p80_weight_pct INTEGER NOT NULL DEFAULT 50 CHECK (breakout_p80_weight_pct BETWEEN 0 AND 80),
+    min_rr_balanced         TEXT    NOT NULL DEFAULT '1.20',
+    min_rr_conservative     TEXT    NOT NULL DEFAULT '1.50',
+    min_rr_aggressive       TEXT    NOT NULL DEFAULT '1.10',
+    max_llm_calls_per_run   INTEGER NOT NULL DEFAULT 10 CHECK (max_llm_calls_per_run BETWEEN 4 AND 15),
+    max_per_sector          INTEGER NOT NULL DEFAULT 2 CHECK (max_per_sector BETWEEN 1 AND 3),
+    breakout_gap_abort_pct  TEXT    NOT NULL DEFAULT '2.0',
+    updated_at              TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+-- 33. V3.0 选股批次扩展元数据表（与 funnel_runs 1:1 关联，承载 5 步漏斗与投委会审计指标）
+CREATE TABLE IF NOT EXISTS v3_run_meta (
+    run_id                      INTEGER PRIMARY KEY REFERENCES funnel_runs(id) ON DELETE CASCADE,
+    engine_version              TEXT    NOT NULL DEFAULT 'V3',
+    active_style                TEXT    NOT NULL DEFAULT 'BALANCED' CHECK (active_style IN ('CONSERVATIVE', 'BALANCED', 'AGGRESSIVE')),
+    n0_universe                 INTEGER NOT NULL DEFAULT 0,
+    n1_board_safe               INTEGER NOT NULL DEFAULT 0,
+    n2_wide_net                 INTEGER NOT NULL DEFAULT 0,
+    n3_preliminary              INTEGER NOT NULL DEFAULT 0,
+    n4_final_selected           INTEGER NOT NULL DEFAULT 0,
+    llm_calls_used              INTEGER NOT NULL DEFAULT 0,
+    llm_calls_budget            INTEGER NOT NULL DEFAULT 10,
+    llm_degraded                INTEGER NOT NULL DEFAULT 0,
+    llm_degraded_reason         TEXT    NOT NULL DEFAULT '',
+    veto_count                  INTEGER NOT NULL DEFAULT 0,
+    sector_cap_replaced_count   INTEGER NOT NULL DEFAULT 0,
+    hallucination_dropped_count INTEGER NOT NULL DEFAULT 0,
+    recalculated_at             TEXT    NULL,
+    updated_at                  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+-- 34. V3.0 宽网候选与 AI 投委会审评明细档案表（持久化 S_lurk/S_break/P20/P50/P80/S_ai，支撑 D1 毫秒级零 LLM 风格切换重算）
+CREATE TABLE IF NOT EXISTS v3_candidate_profiles (
+    run_id                 INTEGER NOT NULL REFERENCES funnel_runs(id) ON DELETE CASCADE,
+    trade_date             TEXT    NOT NULL,
+    code                   TEXT    NOT NULL,
+    thscode                TEXT    NOT NULL,
+    engine_version         TEXT    NOT NULL DEFAULT 'V3',
+    initial_style          TEXT    NOT NULL CHECK (initial_style IN ('LURK', 'BREAKOUT', 'WATCHING')),
+    final_style            TEXT    NOT NULL CHECK (final_style IN ('LURK', 'BREAKOUT', 'WATCHING')),
+    stage_status           TEXT    NOT NULL CHECK (stage_status IN ('FINAL_SELECTED', 'FINAL_ELIMINATED', 'VETOED', 'PRELIMINARY_ELIMINATED', 'LOW_RR', 'SECTOR_CAP_REPLACED', 'WATCHLIST_ONLY')),
+    stage_reason           TEXT    NOT NULL DEFAULT '',
+    in_wide_net            INTEGER NOT NULL DEFAULT 0,
+    passed_preliminary     INTEGER NOT NULL DEFAULT 0,
+    s_lurk                 REAL    NOT NULL DEFAULT 0,
+    s_break                REAL    NOT NULL DEFAULT 0,
+    s_track                REAL    NOT NULL DEFAULT 0,
+    s_kronos               REAL    NOT NULL DEFAULT 0,
+    s_ai                   REAL    NULL,
+    s_final                REAL    NOT NULL DEFAULT 0,
+    score_breakdown_json   TEXT    NOT NULL DEFAULT '{}',
+    kronos_p20             TEXT    NULL,
+    kronos_p50             TEXT    NULL,
+    kronos_p80             TEXT    NULL,
+    tech_support_price     TEXT    NULL,
+    stop_anchor_source     TEXT    NOT NULL DEFAULT '',
+    target_formula_note    TEXT    NOT NULL DEFAULT '',
+    sector_crowding_stage  TEXT    NOT NULL DEFAULT 'NEW_CONCEPT',
+    catalyst_matched       INTEGER NOT NULL DEFAULT 0,
+    catalyst_summary       TEXT    NOT NULL DEFAULT '',
+    preliminary_reason     TEXT    NOT NULL DEFAULT '',
+    ai_veto                INTEGER NOT NULL DEFAULT 0,
+    ai_veto_reason         TEXT    NOT NULL DEFAULT '',
+    ai_core_logic          TEXT    NOT NULL DEFAULT '',
+    ai_risk_audit          TEXT    NOT NULL DEFAULT '',
+    notice_titles_json     TEXT    NOT NULL DEFAULT '[]',
+    notice_missing         INTEGER NOT NULL DEFAULT 0,
+    red_trial_mode         INTEGER NOT NULL DEFAULT 0,
+    position_scale_pct     INTEGER NOT NULL DEFAULT 100,
+    created_at             TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    PRIMARY KEY (run_id, code)
+);
+CREATE INDEX IF NOT EXISTS idx_v3_profiles_run_status ON v3_candidate_profiles(run_id, stage_status, s_final DESC);
+CREATE INDEX IF NOT EXISTS idx_v3_profiles_code_date ON v3_candidate_profiles(code, trade_date DESC, run_id DESC);
+
+-- 35. V3.0 10万模拟仓双风格撮合与跳空放弃审计日志表（D2 跳空 > +2.0% 自动放弃追高留痕）
+CREATE TABLE IF NOT EXISTS paper_match_logs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_date  TEXT    NOT NULL,
+    code        TEXT    NOT NULL,
+    name        TEXT    NOT NULL,
+    pick_style  TEXT    NOT NULL CHECK (pick_style IN ('LURK', 'BREAKOUT')),
+    action      TEXT    NOT NULL CHECK (action IN ('FILLED', 'SKIPPED_GAP_TOO_HIGH', 'SKIPPED_LIMIT_UP', 'SKIPPED_NO_CASH', 'SKIPPED_RED_CAP')),
+    open_price  TEXT    NULL,
+    limit_price TEXT    NULL,
+    gap_pct     TEXT    NULL,
+    reason      TEXT    NOT NULL,
+    created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_paper_match_logs_date ON paper_match_logs(trade_date DESC, id DESC);
+
+-- V3.0 默认配置单行种子（幂等）
+INSERT OR IGNORE INTO v3_engine_settings (id) VALUES (1);
 
 
 -- =============================================================================
