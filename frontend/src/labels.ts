@@ -16,8 +16,34 @@ export const sources = {
 };
 export const patterns = {
   PULLBACK: "回调低吸型",
-  BREAKOUT: "温和启动型",
+  BREAKOUT: "强势突破",
   WATCHING: "观察中",
+};
+export const strategyStyles = {
+  CONSERVATIVE: "保守稳健",
+  BALANCED: "均衡波段",
+  AGGRESSIVE: "进取猎手",
+};
+export const pickStyles = {
+  LURK: "低位潜伏",
+  BREAKOUT: "强势突破",
+  WATCHING: "观察中",
+};
+export const v3StageStatuses = {
+  FINAL_SELECTED: "终审入选",
+  FINAL_ELIMINATED: "终审淘汰",
+  VETOED: "一票否决",
+  PRELIMINARY_ELIMINATED: "初审淘汰",
+  LOW_RR: "盈亏比低于底线",
+  SECTOR_CAP_REPLACED: "集中度递补",
+  WATCHLIST_ONLY: "仅自选观察",
+};
+export const paperMatchActions = {
+  FILLED: "已自动撮合",
+  SKIPPED_GAP_TOO_HIGH: "跳空过高放弃",
+  SKIPPED_LIMIT_UP: "封涨停未成交",
+  SKIPPED_NO_CASH: "资金不足跳过",
+  SKIPPED_RED_CAP: "红灯仓位上限跳过",
 };
 export const pushes = {
   DELIVERED: "已送达",
@@ -43,6 +69,7 @@ export const signals = {
   TIME_STOP: "时间止损",
   POSITIVE_NEWS: "突发利好",
   LOW_BUY: "低吸买点",
+  BREAKOUT_BUY: "突破买点",
   BRIEF_PREMARKET: "盘前速览",
   BRIEF_CLOSE: "收盘小结",
   BRIEF_PLAN: "盘后选股",
@@ -155,6 +182,10 @@ export const labels: Record<string, string> = {
   ...levels,
   ...temperature,
   ...patterns,
+  ...strategyStyles,
+  ...pickStyles,
+  ...v3StageStatuses,
+  ...paperMatchActions,
   ...board,
   ...sources,
   ...pushes,
@@ -340,4 +371,106 @@ export function resonanceTagType(
     default:
       return "default";
   }
+}
+
+export function strategyStyleLabel(style?: string | null): string {
+  if (style && Object.hasOwn(strategyStyles, style))
+    return strategyStyles[style as keyof typeof strategyStyles];
+  return "均衡波段";
+}
+
+export function pickStyleLabel(style?: string | null): string {
+  if (style && Object.hasOwn(pickStyles, style))
+    return pickStyles[style as keyof typeof pickStyles];
+  if (style === "PULLBACK") return "低位潜伏";
+  return "观察中";
+}
+
+export function pickStyleTagType(
+  style?: string | null,
+): "success" | "warning" | "error" | "info" | "default" {
+  if (style === "LURK" || style === "PULLBACK") return "success";
+  if (style === "BREAKOUT") return "warning";
+  return "default";
+}
+
+export function stageStatusLabel(status?: string | null): string {
+  if (status && Object.hasOwn(v3StageStatuses, status))
+    return v3StageStatuses[status as keyof typeof v3StageStatuses];
+  return status ? cn(status) : "仅自选观察";
+}
+
+export function stageStatusTagType(
+  status?: string | null,
+): "success" | "warning" | "error" | "info" | "default" {
+  switch (status) {
+    case "FINAL_SELECTED":
+      return "success";
+    case "VETOED":
+      return "error";
+    case "SECTOR_CAP_REPLACED":
+      return "info";
+    case "LOW_RR":
+      return "warning";
+    default:
+      return "default";
+  }
+}
+
+export function paperMatchActionLabel(action?: string | null): string {
+  if (action && Object.hasOwn(paperMatchActions, action))
+    return paperMatchActions[action as keyof typeof paperMatchActions];
+  return action ? cn(action) : "其他";
+}
+
+export function paperMatchActionTagType(
+  action?: string | null,
+): "success" | "warning" | "error" | "info" | "default" {
+  switch (action) {
+    case "FILLED":
+      return "success";
+    case "SKIPPED_GAP_TOO_HIGH":
+      return "warning";
+    case "SKIPPED_LIMIT_UP":
+    case "SKIPPED_RED_CAP":
+      return "error";
+    case "SKIPPED_NO_CASH":
+      return "info";
+    default:
+      return "default";
+  }
+}
+
+export function tempTagType(
+  level?: string | null,
+): "success" | "warning" | "error" | "default" {
+  if (level === "GREEN") return "success";
+  if (level === "RED") return "error";
+  if (level === "YELLOW") return "warning";
+  return "default";
+}
+
+export function formatBoardsBadge(boards?: string[] | null): string {
+  if (!boards?.length) return "仅沪深主板 60/00 · 每日精选 100% 可买";
+  if (boards.length === 1 && boards[0] === "MAIN")
+    return "仅沪深主板 60/00 · 每日精选 100% 可买";
+  return `已开 ${boards.map((b) => cn(b)).join(" / ")} · 每日精选 100% 可买`;
+}
+
+export function formatRunDuration(
+  startedAt?: string | null,
+  finishedAt?: string | null,
+): string {
+  if (!startedAt || !finishedAt) return "";
+  const parse = (raw: string) => {
+    const iso = raw.replace(" ", "T");
+    return Date.parse(/(Z|[+-]\d{2}:?\d{2})$/i.test(iso) ? iso : iso + "+08:00");
+  };
+  const start = parse(startedAt);
+  const end = parse(finishedAt);
+  if (Number.isNaN(start) || Number.isNaN(end) || end < start) return "";
+  const totalSec = Math.max(1, Math.round((end - start) / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return mins > 0 ? `${mins}分${secs}秒` : `${secs}秒`;
 }

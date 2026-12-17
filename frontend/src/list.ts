@@ -20,8 +20,20 @@ export function listing<T>(
     conflict.value = false;
     for (const [k, v] of Object.entries(headers.value)) {
       if (!v.length) continue;
-      if (params[k] && !v.includes(params[k])) conflict.value = true;
-      params[k] ||= v.join(",");
+      if (params[k]) {
+        const draftValues = params[k]
+          .split(",")
+          .map((item) => item.trim())
+          .filter(Boolean);
+        const intersection = draftValues.filter((item) => v.includes(item));
+        if (!intersection.length) {
+          conflict.value = true;
+        } else {
+          params[k] = intersection.join(",");
+        }
+      } else {
+        params[k] = v.join(",");
+      }
     }
     page.value = 1;
     query.value = params;

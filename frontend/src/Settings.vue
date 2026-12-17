@@ -34,6 +34,7 @@ import { cn, labels } from "./labels";
 import type { SettingsUpdateRequest as Form, SettingsDto } from "./contract";
 import State from "./State.vue";
 import RadarSettingsPanel from "./radar/RadarSettingsPanel.vue";
+import V3SettingsPanel from "./V3SettingsPanel.vue";
 
 type Field = [keyof Form, string, number?, number?];
 
@@ -157,6 +158,10 @@ const jobNames: Record<string, string> = {
   radar_calendar_sync: "解禁与财报日历同步",
   radar_commodity_sync: "内外盘商品与仓单同步",
   radar_crowding_calc: "板块拥挤度周期计算",
+  // V3.0 Two-Stage AI Committee Jobs
+  v3_funnel_eod: "V3.0 盘后两级 AI 选股",
+  v3_screener_eod: "V3.0 盘后两级 AI 选股",
+  v3_style_recalc: "作战风格即时重算",
 };
 
 function jobTitle(key: string) {
@@ -587,6 +592,9 @@ function restore() {
       }}</span>
     </div>
   </form>
+
+  <!-- V3.0 扩展：两级 AI 投委会与双风格引擎配置 Bento 卡片 -->
+  <V3SettingsPanel />
 
   <!-- V2.0 非侵入联动：全球视野与风口雷达配置 Bento 卡片 -->
   <RadarSettingsPanel />

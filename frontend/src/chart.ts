@@ -1,6 +1,11 @@
 import type { StockDetailDto } from "./contract";
 import { echartsThemeColors } from "./theme";
 
+const DEFAULT_STOP_NOTE =
+  "动态止损价自动取近期技术支撑位与 Kronos P20 下轨的较优锚点，并约束在安全走廊内";
+const DEFAULT_TARGET_NOTE =
+  "低位潜伏型以 Kronos P50 中位路径评估稳健空间；强势突破型融合 P50 与 P80 乐观上轨评估右侧爆发空间";
+
 export function options(s: StockDetailDto, dark: boolean) {
   const { bars: b, kronosPoints: p } = s;
   const c = echartsThemeColors(dark);
@@ -15,10 +20,25 @@ export function options(s: StockDetailDto, dark: boolean) {
     anchor,
     ...path,
   ];
+  const isBreakout = s.pickStyle === "BREAKOUT";
+  const stopNote = s.stopAnchorSource || DEFAULT_STOP_NOTE;
+  const targetNote = s.targetFormulaNote || DEFAULT_TARGET_NOTE;
+
   const priceLines = [
-    { v: s.stopLossPrice, color: up, name: "止损" },
-    { v: s.targetPrice, color: c.warn, name: "目标" },
+    {
+      v: s.stopLossPrice,
+      color: up,
+      name: "动态支撑止损",
+      note: stopNote,
+    },
+    {
+      v: s.targetPrice,
+      color: c.warn,
+      name: isBreakout ? "有效目标(P50/P80)" : "有效目标(P50)",
+      note: targetNote,
+    },
   ].filter((x) => x.v);
+
   const series = [
     {
       type: "candlestick",
@@ -48,16 +68,28 @@ export function options(s: StockDetailDto, dark: boolean) {
       },
       markLine: {
         symbol: "none",
-        silent: true,
+        silent: false,
         label: {
           position: "insideEndTop",
           formatter: "{b} {c}",
           color: c.ink,
+          fontSize: 11,
+        },
+        tooltip: {
+          trigger: "item",
+          formatter: (param: { name?: string; value?: number; data?: { note?: string } }) =>
+            [
+              `${param.name ?? ""} ${param.value ?? ""}`,
+              param.data?.note ?? "",
+            ]
+              .filter(Boolean)
+              .join("\n"),
         },
         data: priceLines.map((x) => ({
           name: x.name,
           yAxis: Number(x.v),
-          lineStyle: { color: x.color, type: "dashed", width: 1.5 },
+          note: x.note,
+          lineStyle: { color: x.color, type: "dashed", width: 1.6 },
         })),
       },
     },
@@ -144,21 +176,31 @@ export function options(s: StockDetailDto, dark: boolean) {
         const i = a[0]?.dataIndex,
           x = b[i],
           y = p[i - b.length];
-        return x
-          ? [
-              x.date,
-              "开 " + x.open + "  收 " + x.close,
-              "高 " + x.high + "  低 " + x.low,
-              "成交量 " + x.volume,
-            ].join("\n")
-          : y
-            ? [
-                y.date,
-                "乐观上轨 " + y.upperBand.toFixed(2),
-                "预测中位 " + y.medianClose.toFixed(2),
-                "风险下轨 " + y.lowerBand.toFixed(2),
-              ].join("\n")
-            : "";
+        if (x) {
+          const lines = [
+            x.date,
+            "开 " + x.open + "  收 " + x.close,
+            "高 " + x.high + "  低 " + x.low,
+            "成交量 " + x.volume,
+          ];
+          if (s.stopLossPrice && s.stopAnchorSource) {
+            lines.push(`动态止损 ${s.stopLossPrice}（${s.stopAnchorSource}）`);
+          }
+          return lines.join("\n");
+        }
+        if (y) {
+          const lines = [
+            y.date,
+            "乐观上轨 " + y.upperBand.toFixed(2),
+            "预测中位 " + y.medianClose.toFixed(2),
+            "风险下轨 " + y.lowerBand.toFixed(2),
+          ];
+          if (s.targetPrice && s.targetFormulaNote) {
+            lines.push(`风格化目标 ${s.targetPrice}（${s.targetFormulaNote}）`);
+          }
+          return lines.join("\n");
+        }
+        return "";
       },
     },
     axisPointer: { link: [{ xAxisIndex: "all" }] },

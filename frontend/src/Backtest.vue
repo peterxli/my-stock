@@ -1,31 +1,41 @@
 <script setup lang="ts">
 import { computed, onScopeDispose, ref, shallowRef, watch } from "vue";
 import {
+  NAlert,
   NButton,
-  NSelect,
-  NDatePicker,
-  NInput,
-  NInputNumber,
   NCheckbox,
   NCheckboxGroup,
-  NProgress,
-  NAlert,
+  NDatePicker,
   NEmpty,
+  NInput,
+  NInputNumber,
+  NProgress,
+  NSelect,
+  NTag,
 } from "naive-ui";
-import { Play } from "@lucide/vue";
-import { api, date, resource, useDesk } from "./api";
-import { board, cn } from "./labels";
+import { Play, Sprout, Zap } from "@lucide/vue";
+import { api, date, resource, useDesk, v3Api } from "./api";
+import {
+  board,
+  cn,
+  signed,
+  strategyStyleLabel,
+  strategyStyles,
+  tone,
+} from "./labels";
 import { listing } from "./list";
 import { monthsAgo, periodError } from "./performance";
 import type {
-  BacktestRunDto,
   BacktestCreateRequest,
+  BacktestRunDto,
   BoardCode,
+  StrategyStyle,
+  StyleMetricDto,
 } from "./contract";
-import State from "./State.vue";
 import Pager from "./Pager.vue";
-import Replay from "./Replay.vue";
 import Performance from "./Performance.vue";
+import Replay from "./Replay.vue";
+import State from "./State.vue";
 
 const desk = useDesk();
 
@@ -41,22 +51,32 @@ const form = ref<Required<BacktestCreateRequest>>({
   trailingDrawdownPct: "3",
   timeStopTradingDays: 10,
   enableTemperatureGate: true,
+  strategyStyle: "BALANCED",
+  stopCorridorMinPct: "3.0",
+  stopCorridorMaxPct: "8.0",
+  enableRedTrial: true,
 });
 
 const modeOptions = [
-  { label: "快速纪律回测 · 1–2 年", value: "FAST_DISCIPLINE" },
+  { label: "快速纪律回测 · 1–2 年（0 LLM）", value: "FAST_DISCIPLINE" },
   { label: "完整 Kronos AI · 1–3 个月", value: "FULL_KRONOS_AI" },
 ];
+
+const styleOptions = (
+  Object.entries(strategyStyles) as [StrategyStyle, string][]
+).map(([value, label]) => ({ value, label }));
 
 const fields = [
   ["initialCapital", "初始资金（元）"],
   ["maxSinglePositionPct", "单票仓位上限 %"],
-  ["stopLossPct", "止损幅度 %"],
+  ["stopCorridorMinPct", "动态止损走廊下限 %"],
+  ["stopCorridorMaxPct", "动态止损走廊上限 %"],
   ["trailingActivatePct", "移动止盈激活 %"],
   ["trailingDrawdownPct", "移动止盈回撤 %"],
 ] as const;
 
 const settings = resource(() => api("getSettings"));
+const v3Settings = resource(() => v3Api.getSettings());
 
 watch(settings.data, (s) => {
   if (!s) return;
@@ -76,9 +96,30 @@ watch(settings.data, (s) => {
   });
 });
 
+watch(v3Settings.data, (v3) => {
+  if (!v3) return;
+  if (v3.strategyStyle) form.value.strategyStyle = v3.strategyStyle;
+  if (v3.stopCorridorMinPct)
+    form.value.stopCorridorMinPct = v3.stopCorridorMinPct;
+  if (v3.stopCorridorMaxPct)
+    form.value.stopCorridorMaxPct = v3.stopCorridorMaxPct;
+});
+
+const corridorError = computed(() => {
+  const minVal = Number(form.value.stopCorridorMinPct);
+  const maxVal = Number(form.value.stopCorridorMaxPct);
+  if (!Number.isFinite(minVal) || minVal < 2.0 || minVal > 5.0)
+    return "止损走廊下限须在 2%–5% 之间且低于上限";
+  if (!Number.isFinite(maxVal) || maxVal < 5.0 || maxVal > 12.0)
+    return "止损走廊上限须在 5%–12% 之间";
+  if (minVal >= maxVal) return "止损走廊下限须在 2%–5% 之间且低于上限";
+  return "";
+});
+
 const invalid = computed(
   () =>
     periodError(form.value) ||
+    corridorError.value ||
     (!form.value.boards.length ? "请至少选择一个板块" : ""),
 );
 
@@ -92,14 +133,13 @@ function onModeChange(m: "FAST_DISCIPLINE" | "FULL_KRONOS_AI") {
   range(m === "FAST_DISCIPLINE" ? 12 : 3);
 }
 
-const { data, page, pages, size, loading, error, retry } = listing<BacktestRunDto>(
-  {},
-  ({ page, pageSize }) =>
+const { data, page, pages, size, loading, error, retry } =
+  listing<BacktestRunDto>({}, ({ page, pageSize }) =>
     api("listBacktests", {
       page: Number(page),
       pageSize: Number(pageSize) as 50 | 200,
     }),
-);
+  );
 
 const selected = ref<number>();
 const run = shallowRef<BacktestRunDto>();
@@ -107,6 +147,21 @@ const failure = ref("");
 const running = computed(() =>
   ["RUNNING", "PENDING"].includes(run.value?.status ?? ""),
 );
+
+const styleComparisonRows = computed<
+  { key: "LURK" | "BREAKOUT"; label: string; stat: StyleMetricDto | null }[]
+>(() => [
+  {
+    key: "LURK",
+    label: "低位潜伏",
+    stat: run.value?.styleStats?.lurk ?? null,
+  },
+  {
+    key: "BREAKOUT",
+    label: "强势突破",
+    stat: run.value?.styleStats?.breakout ?? null,
+  },
+]);
 
 let controller: AbortController | undefined;
 let timer: number;
@@ -161,7 +216,7 @@ watch(
 const historyOptions = computed(() =>
   (data.value?.items ?? []).map((r) => ({
     value: r.id,
-    label: `记录 ${r.id} · ${cn(r.mode)} · ${r.startDate} 至 ${r.endDate} · ${cn(r.id === run.value?.id ? run.value.status : r.status)}`,
+    label: `记录 ${r.id} · ${cn(r.mode)}${r.strategyStyle ? " · " + strategyStyleLabel(r.strategyStyle) : ""} · ${r.startDate} 至 ${r.endDate} · ${cn(r.id === run.value?.id ? run.value.status : r.status)}`,
   })),
 );
 
@@ -193,9 +248,17 @@ function submit() {
           :options="modeOptions"
           :virtual-scroll="false"
           size="small"
-          style="width: 240px"
+          style="width: 255px"
           aria-label="回测模式"
           @update:value="onModeChange"
+        />
+        <NSelect
+          v-model:value="form.strategyStyle"
+          :options="styleOptions"
+          :virtual-scroll="false"
+          size="small"
+          style="width: 140px"
+          aria-label="作战风格"
         />
         <NButton
           v-for="n in [1, 3, 12, 24]"
@@ -240,7 +303,7 @@ function submit() {
           <NInput
             size="small"
             :value="String(form[key])"
-            :input-props="{ inputmode: 'decimal' }"
+            :input-props="{ inputmode: 'decimal', 'aria-label': label }"
             @update:value="(v: string) => (form[key] = v)"
           />
         </div>
@@ -268,8 +331,12 @@ function submit() {
           </div>
         </NCheckboxGroup>
 
+        <NCheckbox v-model:checked="form.enableRedTrial">
+          启用红灯轻仓试错
+        </NCheckbox>
+
         <NCheckbox v-model:checked="form.enableTemperatureGate">
-          温度计红灯空仓
+          启用大盘温度计风控
         </NCheckbox>
 
         <NButton
@@ -350,14 +417,99 @@ function submit() {
 
   <div v-else-if="data" class="bento-card">
     <NEmpty
-      description="选择回测时间与纪律参数，点击「开始回测」检验过去 1~2 年的策略实战表现"
+      description="选择回测时间、作战风格与动态止损走廊，点击「开始回测」检验 V3.0 策略实战表现"
     />
   </div>
 
   <template v-if="run?.status === 'SUCCESS'">
     <section class="bento-card mb-4">
+      <div v-if="run.strategyStyle" class="row mb-3">
+        <NTag size="small" type="info" :bordered="false">
+          作战风格：{{ strategyStyleLabel(run.strategyStyle) }}
+        </NTag>
+        <NTag size="small" :bordered="false">{{ cn(run.mode) }}</NTag>
+      </div>
+
       <Performance :data="run" />
+
+      <!-- V3.0 新增：低位潜伏 vs 强势突破分风格收益与胜率对照表 -->
+      <div class="mt-5 pt-4 border-t border-[var(--line)] v3-backtest-style-table">
+        <h4 class="m-0 mb-3 text-[14px] font-bold">
+          低位潜伏 vs 强势突破分风格收益与胜率对照
+        </h4>
+        <div class="bento-grid-2">
+          <article
+            v-for="row in styleComparisonRows"
+            :key="row.key"
+            class="bento-inner flex flex-col gap-2.5"
+          >
+            <div class="row justify-between">
+              <NTag
+                size="small"
+                round
+                :bordered="false"
+                :class="
+                  row.key === 'LURK' ? 'pick-tag-lurk' : 'pick-tag-breakout'
+                "
+              >
+                <template #icon>
+                  <Sprout v-if="row.key === 'LURK'" :size="12" />
+                  <Zap v-else :size="12" />
+                </template>
+                {{ row.label }}
+              </NTag>
+              <span class="muted-text text-[12px] num">
+                交易 {{ row.stat?.totalTrades ?? 0 }} 笔 · 平仓
+                {{ row.stat?.closedTrades ?? 0 }} 笔
+              </span>
+            </div>
+
+            <div
+              v-if="!row.stat || row.stat.closedTrades === 0"
+              class="muted-text text-[12px]"
+            >
+              「{{ row.label }}」风格在本区间暂未产生已平仓交易记录
+            </div>
+
+            <div v-else class="grid grid-cols-2 sm:grid-cols-4 gap-2 num">
+              <div>
+                <span class="metric-label">胜率</span>
+                <span class="font-bold text-[15px]">
+                  {{
+                    row.stat.winRatePct != null ? row.stat.winRatePct + "%" : "—"
+                  }}
+                </span>
+              </div>
+              <div>
+                <span class="metric-label">盈亏比</span>
+                <span class="font-bold text-[15px]">
+                  {{ row.stat.profitLossRatio ?? "—" }}
+                </span>
+              </div>
+              <div>
+                <span class="metric-label">平均收益</span>
+                <span
+                  class="font-bold text-[15px]"
+                  :class="tone(row.stat.avgReturnPct)"
+                >
+                  {{ signed(row.stat.avgReturnPct, "%") }}
+                </span>
+              </div>
+              <div>
+                <span class="metric-label">累计净盈亏</span>
+                <span
+                  class="font-bold text-[15px]"
+                  :class="tone(row.stat.netPnl)"
+                >
+                  {{ signed(row.stat.netPnl) }}
+                </span>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
     </section>
+
     <Replay :key="run.id" :run-id="run.id" />
   </template>
 </template>
