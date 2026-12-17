@@ -628,7 +628,7 @@ def schedule(clock=None):
         s = settings(c)
         ran = one(
             c,
-            "select id from funnel_runs where trade_date=? and (trigger_type='MANUAL' or status in ('RUNNING','SUCCESS'))",
+            "select id from funnel_runs where trade_date=? and status in ('RUNNING','SUCCESS','PARTIAL')",
             day,
         )
     jobs = {}
