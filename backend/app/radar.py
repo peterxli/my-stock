@@ -1411,11 +1411,62 @@ def sync_sector_crowding_from_duckdb(
             and max_hist_d is not None
             and min_hist_d <= min_idx_d
         ):
-            scan_start_d = max(min_idx_d, max_hist_d - timedelta(days=15))
+            cand_start_d = max(min_idx_d, max_hist_d - timedelta(days=15))
+            if cand_start_d > min_idx_d:
+                has_gap = (
+                    m.execute(
+                        """
+                        SELECT 1
+                        FROM index_daily_bars i
+                        JOIN (
+                            SELECT DISTINCT trade_date
+                            FROM daily_bars
+                            WHERE trade_date >= ? AND trade_date < ?
+                              AND turnover IS NOT NULL AND turnover > 0
+                        ) d ON d.trade_date = i.trade_date
+                        LEFT JOIN sector_turnover_history h
+                          ON h.sector_code = i.index_code AND h.trade_date = i.trade_date
+                        WHERE i.index_type != 'BROAD'
+                          AND i.turnover IS NOT NULL AND i.turnover > 0
+                          AND i.trade_date >= ? AND i.trade_date < ?
+                          AND h.sector_code IS NULL
+                        LIMIT 1
+                        """,
+                        [
+                            min_idx_d.isoformat(),
+                            cand_start_d.isoformat(),
+                            min_idx_d.isoformat(),
+                            cand_start_d.isoformat(),
+                        ],
+                    ).fetchone()
+                    is not None
+                )
+                scan_start_d = min_idx_d if has_gap else cand_start_d
+            else:
+                scan_start_d = min_idx_d
         else:
             scan_start_d = min_idx_d
 
+        lag_start_d = scan_start_d
+        if scan_start_d > min_idx_d:
+            lag_start_d = max(min_idx_d, scan_start_d - timedelta(days=15))
+            prev_idx_row = m.execute(
+                """
+                SELECT MAX(trade_date)
+                FROM index_daily_bars
+                WHERE index_type != 'BROAD'
+                  AND turnover IS NOT NULL
+                  AND turnover > 0
+                  AND trade_date < ?
+                """,
+                [scan_start_d.isoformat()],
+            ).fetchone()
+            prev_idx_d = _as_date(prev_idx_row[0]) if prev_idx_row else None
+            if prev_idx_d is not None and prev_idx_d < lag_start_d:
+                lag_start_d = max(min_idx_d, prev_idx_d)
+
         scan_start = scan_start_d.isoformat()
+        lag_start = lag_start_d.isoformat()
         scan_end = max_idx_d.isoformat()
 
         # 1. Bounded vectorized backfill / incremental refresh of sector_turnover_history
@@ -1452,23 +1503,19 @@ def sync_sector_crowding_from_duckdb(
               b.sector_name,
               b.trade_date,
               b.close,
-              COALESCE(
-                CASE WHEN b.prev_close IS NOT NULL AND b.prev_close > 0 AND b.close IS NOT NULL
-                     THEN ROUND(((b.close / b.prev_close) - 1.0) * 100.0, 4)
-                     ELSE NULL END,
-                h.change_1d_pct
-              ) AS change_1d_pct,
+              CASE WHEN b.prev_close IS NOT NULL AND b.prev_close > 0 AND b.close IS NOT NULL
+                   THEN ROUND(((b.close / b.prev_close) - 1.0) * 100.0, 4)
+                   ELSE NULL END AS change_1d_pct,
               b.turnover,
               b.market_total_turnover,
               CASE WHEN b.market_total_turnover > 0
                    THEN ROUND(b.turnover * 100.0 / b.market_total_turnover, 4)
                    ELSE 0.0 END AS turnover_share_pct
             FROM idx_bars b
-            LEFT JOIN sector_turnover_history h
-              ON h.sector_code = b.sector_code AND h.trade_date = b.trade_date
-            WHERE b.market_total_turnover > 0
+            WHERE b.trade_date >= ?
+              AND b.market_total_turnover > 0
             """,
-            [scan_start, scan_end, scan_start, scan_end],
+            [scan_start, scan_end, lag_start, scan_end, scan_start],
         )
 
     target_row = m.execute(

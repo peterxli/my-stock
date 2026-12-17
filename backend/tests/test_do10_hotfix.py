@@ -1,5 +1,7 @@
 import logging
-from datetime import date, datetime, timedelta
+import math
+from datetime import date, datetime, timedelta, timezone
+from email.utils import format_datetime
 
 import httpx
 import pytest
@@ -286,7 +288,7 @@ def test_do10_indexes_retry_recovery_and_bad_code_bisect(monkeypatch, caplog):
             if bad_3001 in codes:
                 raise ValueError("同花顺接口错误(code=3001): invalid thscode")
             if bad_persistent in codes:
-                raise ValueError("同花顺接口限流或异常(HTTP 502)")
+                raise ValueError("同花顺接口错误(code=3004): invalid index thscode")
             return [
                 {"thscode": c, "item": [_make_bar(DAY, close=1200.0)]} for c in codes
             ]
@@ -623,6 +625,7 @@ def test_do10_crowding_bounded_scan_and_incremental_equivalence():
             initial_70[-1],
             initial_70[0],
             initial_70[-1],
+            initial_70[0],
         ]
         # Verify initial backfill matches unrestricted full-table computation
         hist_after_init = m.execute(
@@ -649,16 +652,22 @@ def test_do10_crowding_bounded_scan_and_incremental_equivalence():
 
         assert len(spy_m.backfill_calls) == 2
         _sql2, params2 = spy_m.backfill_calls[1]
-        expected_inc_start = max(
+        expected_inc_start_d = max(
             date.fromisoformat(initial_70[0]),
             date.fromisoformat(initial_70[-1]) - timedelta(days=15),
+        )
+        expected_inc_start = expected_inc_start_d.isoformat()
+        expected_lag_start = max(
+            date.fromisoformat(initial_70[0]),
+            expected_inc_start_d - timedelta(days=15),
         ).isoformat()
         assert expected_inc_start > initial_70[0]
         assert params2 == [
             expected_inc_start,
             extra_2[-1],
-            expected_inc_start,
+            expected_lag_start,
             extra_2[-1],
+            expected_inc_start,
         ]
 
         inc_history = m.execute(
@@ -715,3 +724,539 @@ def test_do10_throttle_wait_enforces_min_interval_and_env_override(monkeypatch):
     ths._throttle_wait()
     ths._throttle_wait()
     assert sleeps == []
+
+
+def test_do10_def01_crowding_gap_recovery_and_boundary_lag_recompute():
+    def _seed_sector_bars(m, day_list: list[str], sector_ids: list[int], offset: int):
+        daily_rows = []
+        idx_rows = []
+        for pos, d_str in enumerate(day_list):
+            idx = offset + pos
+            mkt_turn = 100e9 + (idx % 11) * 3e9
+            daily_rows.append(
+                ("600519.SH", d_str, 100.0, 102.0, 99.0, 101.0, 1e6, mkt_turn)
+            )
+            for s_i in sector_ids:
+                scode = f"88{s_i:04d}.TI"
+                sname = f"恢复板块{s_i:03d}"
+                stype = "INDUSTRY" if s_i < 20 else "CONCEPT"
+                close = (
+                    1000.0
+                    + idx * (1.2 + (s_i % 13) * 0.15)
+                    + ((idx + s_i) % 7 - 3) * 4.0
+                )
+                turn = (1.5e9 + (s_i % 20) * 1e8) * (0.8 + ((idx * 3 + s_i) % 9) * 0.06)
+                idx_rows.append(
+                    (
+                        scode,
+                        sname,
+                        stype,
+                        d_str,
+                        close * 0.99,
+                        close * 1.02,
+                        close * 0.98,
+                        close,
+                        5e5,
+                        turn,
+                    )
+                )
+        m.executemany(
+            "insert or replace into daily_bars values (?,?,?,?,?,?,?,?)", daily_rows
+        )
+        m.executemany(
+            "insert or replace into index_daily_bars values (?,?,?,?,?,?,?,?,?,?)",
+            idx_rows,
+        )
+
+    with db.market() as m:
+        open_81 = _seed_trading_days(m, DAY, 81)
+        assert len(open_81) == 81
+        days_80 = open_81[:80]
+        day_81 = open_81[80:]
+
+        # 1. Case A: Post-disaster recovery — only 10 sectors synced for 80 days, then 50 newly recovered sectors
+        #    are backfilled with all 81 days while min_hist_d == min_idx_d.
+        _seed_sector_bars(m, days_80, list(range(10)), offset=0)
+        with db.db(True) as c:
+            radar.sync_sector_crowding_from_duckdb(c, m, trade_date=days_80[-1])
+
+        _seed_sector_bars(m, open_81, list(range(10, 60)), offset=0)
+        _seed_sector_bars(m, day_81, list(range(10)), offset=80)
+        with db.db(True) as c:
+            radar.sync_sector_crowding_from_duckdb(c, m, trade_date=day_81[0])
+            rec_crowding = db.rows(
+                c,
+                "select sector_code, history_days, percentile_120d, volume_ratio_5_20, crowding_stage "
+                "from radar_sector_crowding where trade_date=? order by sector_code",
+                day_81[0],
+            )
+
+        s25_cnt, s25_nulls_after_first = m.execute(
+            "select count(*), sum(case when trade_date>? and change_1d_pct is null then 1 else 0 end) "
+            "from sector_turnover_history where sector_code='880025.TI'",
+            [open_81[0]],
+        ).fetchone()
+        assert s25_cnt == 81
+        assert s25_nulls_after_first == 0
+
+        hist_after_recovery = m.execute(
+            "select sector_code, trade_date, close, change_1d_pct, turnover_share_pct "
+            "from sector_turnover_history order by 1, 2"
+        ).fetchall()
+        assert len(hist_after_recovery) == 60 * 81
+
+        # Compare against full recompute from empty sector_turnover_history
+        m.execute("delete from sector_turnover_history")
+        with db.db(True) as c:
+            c.execute("delete from radar_sector_crowding")
+            radar.sync_sector_crowding_from_duckdb(c, m, trade_date=day_81[0])
+            full_crowding = db.rows(
+                c,
+                "select sector_code, history_days, percentile_120d, volume_ratio_5_20, crowding_stage "
+                "from radar_sector_crowding where trade_date=? order by sector_code",
+                day_81[0],
+            )
+        full_hist = m.execute(
+            "select sector_code, trade_date, close, change_1d_pct, turnover_share_pct "
+            "from sector_turnover_history order by 1, 2"
+        ).fetchall()
+        assert hist_after_recovery == full_hist
+        assert rec_crowding == full_crowding
+
+        # 2. Case C: Missing daily_bars on boundary day >= scan_start, backfilled later -> real LAG computes non-NULL change_1d_pct
+        m.execute("delete from index_daily_bars")
+        m.execute("delete from daily_bars")
+        m.execute("delete from sector_turnover_history")
+        _seed_sector_bars(m, days_80, list(range(5)), offset=0)
+        scan_start_iso = (
+            date.fromisoformat(days_80[-1]) - timedelta(days=15)
+        ).isoformat()
+        boundary_td = next(d for d in days_80 if d >= scan_start_iso)
+        m.execute("delete from daily_bars where trade_date=?", [boundary_td])
+        with db.db(True) as c:
+            c.execute("delete from radar_sector_crowding")
+            radar.sync_sector_crowding_from_duckdb(c, m, trade_date=days_80[-1])
+
+        # Backfill daily_bars on boundary_td and add day_81
+        _seed_sector_bars(
+            m, [boundary_td], list(range(5)), offset=days_80.index(boundary_td)
+        )
+        _seed_sector_bars(m, day_81, list(range(5)), offset=80)
+        with db.db(True) as c:
+            radar.sync_sector_crowding_from_duckdb(c, m, trade_date=day_81[0])
+
+        boundary_nulls = m.execute(
+            "select count(*) from sector_turnover_history where trade_date=? and change_1d_pct is null",
+            [boundary_td],
+        ).fetchone()[0]
+        assert boundary_nulls == 0
+
+        # 3. Case D: Close price revised on exact incremental scan_start boundary day -> change_1d_pct recomputes cleanly
+        inc_scan_start_iso = (
+            date.fromisoformat(day_81[0]) - timedelta(days=15)
+        ).isoformat()
+        inc_boundary_td = next(d for d in open_81 if d >= inc_scan_start_iso)
+        inc_prev_td = open_81[open_81.index(inc_boundary_td) - 1]
+        prev_close = float(
+            m.execute(
+                "select close from index_daily_bars where index_code='880000.TI' and trade_date=?",
+                [inc_prev_td],
+            ).fetchone()[0]
+        )
+        m.execute(
+            "update index_daily_bars set close=2000.0 where index_code='880000.TI' and trade_date=?",
+            [inc_boundary_td],
+        )
+        with db.db(True) as c:
+            radar.sync_sector_crowding_from_duckdb(c, m, trade_date=day_81[0])
+        revised_close, revised_chg = m.execute(
+            "select close, change_1d_pct from sector_turnover_history where sector_code='880000.TI' and trade_date=?",
+            [inc_boundary_td],
+        ).fetchone()
+        expected_chg = round(((2000.0 / prev_close) - 1.0) * 100.0, 4)
+        assert float(revised_close) == pytest.approx(2000.0)
+        assert float(revised_chg) == pytest.approx(expected_chg, abs=1e-4)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["http_429", "biz_4001", "http_503", "timeout", "unconfigured"],
+)
+def test_do10_def02_no_bisect_on_transient_or_rate_limit_errors(monkeypatch, scenario):
+    monkeypatch.setenv("MY_STOCK_THS_MIN_INTERVAL_SEC", "0")
+    monkeypatch.setattr(ths, "INDEX_RETRY_COOLDOWNS", (1.5, 3.0))
+    monkeypatch.setattr(ths, "RETRY_DELAYS", (0, 0.5, 1.5, 3.0))
+    monkeypatch.setattr(ths, "secret", lambda k: "fake_key_1234")
+    sleeps: list[float] = []
+    monkeypatch.setattr(ths.time, "sleep", lambda s: sleeps.append(s))
+
+    sectors_10 = [
+        {"thscode": f"882{i:03d}.TI", "name": f"限流板块{i}"} for i in range(10)
+    ]
+    batch_calls: list[tuple[str, ...]] = []
+
+    if scenario == "unconfigured":
+
+        def fake_items_unconf(path, **params):
+            if path.endswith("catalog/ths-index-list"):
+                return sectors_10 if params.get("tag") == "industry" else []
+            if path.endswith("prices/historical-batch"):
+                codes = tuple(params["thscodes"].split(","))
+                if "000001.SH" in codes:
+                    return [{"thscode": c, "item": [_make_bar(DAY)]} for c in codes]
+                batch_calls.append(codes)
+                raise ValueError("同花顺未配置")
+            raise AssertionError(path)
+
+        monkeypatch.setattr(ths, "items", fake_items_unconf)
+        expected_calls = 3  # Round 1 + 2 retry rounds, never split
+    else:
+
+        def fake_httpx_fail(url, params=None, headers=None, timeout=None):
+            req = httpx.Request("GET", url)
+            if url.endswith("catalog/ths-index-list"):
+                items_data = (
+                    sectors_10 if (params or {}).get("tag") == "industry" else []
+                )
+                return httpx.Response(
+                    200, json={"code": 0, "data": {"item": items_data}}, request=req
+                )
+            if url.endswith("prices/historical-batch"):
+                codes = tuple((params or {}).get("thscodes", "").split(","))
+                if "000001.SH" in codes:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "code": 0,
+                            "data": {
+                                "item": [
+                                    {"thscode": c, "item": [_make_bar(DAY)]}
+                                    for c in codes
+                                ]
+                            },
+                        },
+                        request=req,
+                    )
+                batch_calls.append(codes)
+                if scenario == "http_429":
+                    return httpx.Response(
+                        429, headers={"Retry-After": "1"}, request=req
+                    )
+                if scenario == "biz_4001":
+                    return httpx.Response(
+                        200, json={"code": 4001, "message": "rate limited"}, request=req
+                    )
+                if scenario == "http_503":
+                    return httpx.Response(503, request=req)
+                raise httpx.ReadTimeout("timed out")
+            raise AssertionError(url)
+
+        monkeypatch.setattr(ths.httpx, "get", fake_httpx_fail)
+        # Round 1 uses RETRY_DELAYS (4 attempts) + Retry 1 (1 attempt) + Retry 2 (1 attempt) = 6 HTTP calls (never 21/84)
+        expected_calls = 6
+
+    with db.market() as m:
+        m.execute("delete from index_daily_bars")
+        ths.indexes(m, DAY)
+
+    assert len(batch_calls) == expected_calls
+    assert all(len(c) == 10 for c in batch_calls)
+    assert sum(sleeps) <= 10.0
+
+
+def test_do10_def02_bad_code_bisect_single_attempt_and_global_budget_cap(
+    monkeypatch, caplog
+):
+    monkeypatch.setenv("MY_STOCK_THS_MIN_INTERVAL_SEC", "0")
+    monkeypatch.setattr(ths, "INDEX_RETRY_COOLDOWNS", (0, 0))
+    monkeypatch.setattr(ths, "RETRY_DELAYS", (0, 0.5, 1.5, 3.0))
+    monkeypatch.setattr(ths, "secret", lambda k: "fake_key_1234")
+    sleeps: list[float] = []
+    monkeypatch.setattr(ths.time, "sleep", lambda s: sleeps.append(s))
+
+    # Part 1: 10-code batch with 1 bad code (3001) rescues remaining 9 sectors via real httpx.get
+    #         and bisect probes use single attempt (0 retry sleep).
+    sectors_10 = [
+        {"thscode": f"883{i:03d}.TI", "name": f"单坏板块{i}"} for i in range(10)
+    ]
+    bad_code = "883007.TI"
+    probe_calls: list[tuple[str, ...]] = []
+
+    def fake_httpx_single_bad(url, params=None, headers=None, timeout=None):
+        req = httpx.Request("GET", url)
+        if url.endswith("catalog/ths-index-list"):
+            items_data = sectors_10 if (params or {}).get("tag") == "industry" else []
+            return httpx.Response(
+                200, json={"code": 0, "data": {"item": items_data}}, request=req
+            )
+        if url.endswith("prices/historical-batch"):
+            codes = tuple((params or {}).get("thscodes", "").split(","))
+            if "000001.SH" in codes:
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "item": [
+                                {"thscode": c, "item": [_make_bar(DAY)]} for c in codes
+                            ]
+                        },
+                    },
+                    request=req,
+                )
+            probe_calls.append(codes)
+            if bad_code in codes:
+                return httpx.Response(
+                    200, json={"code": 3001, "message": "invalid code"}, request=req
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "item": [
+                            {"thscode": c, "item": [_make_bar(DAY)]} for c in codes
+                        ]
+                    },
+                },
+                request=req,
+            )
+        raise AssertionError(url)
+
+    monkeypatch.setattr(ths.httpx, "get", fake_httpx_single_bad)
+    with db.market() as m:
+        m.execute("delete from index_daily_bars")
+        ths.indexes(m, DAY)
+        saved = {
+            r[0]
+            for r in m.execute(
+                "select index_code from index_daily_bars where trade_date=? and index_type!='BROAD'",
+                [DAY],
+            ).fetchall()
+        }
+    assert saved == {s["thscode"] for s in sectors_10} - {bad_code}
+    assert sleeps == []
+    # 1 initial 10-code call + bisect probes (well under 10)
+    bisect_probes = [c for c in probe_calls if len(c) < 10]
+    assert 1 <= len(bisect_probes) <= 8
+
+    # Part 2: Multiple batches all returning code=3001 must obey INDEX_BISECT_MAX_REQUESTS budget cap.
+    sectors_60 = [
+        {"thscode": f"884{i:03d}.TI", "name": f"全坏板块{i}"} for i in range(60)
+    ]
+    all_3001_calls: list[tuple[str, ...]] = []
+
+    def fake_items_all_3001(path, **params):
+        if path.endswith("catalog/ths-index-list"):
+            return sectors_60 if params.get("tag") == "industry" else []
+        if path.endswith("prices/historical-batch"):
+            codes = tuple(params["thscodes"].split(","))
+            if "000001.SH" in codes:
+                return [{"thscode": c, "item": [_make_bar(DAY)]} for c in codes]
+            all_3001_calls.append(codes)
+            raise ValueError("同花顺接口错误(code=3001): invalid thscode")
+        raise AssertionError(path)
+
+    monkeypatch.setattr(ths, "items", fake_items_all_3001)
+    caplog.clear()
+    with db.market() as m:
+        m.execute("delete from index_daily_bars")
+        with caplog.at_level(logging.WARNING, logger="my_stock"):
+            ths.indexes(m, DAY)
+
+    round1_calls = [c for c in all_3001_calls if len(c) == 10]
+    bisect_calls = [c for c in all_3001_calls if len(c) < 10]
+    assert len(round1_calls) == 6
+    assert len(bisect_calls) == ths.INDEX_BISECT_MAX_REQUESTS
+    assert ths.INDEX_BISECT_MAX_REQUESTS <= 24
+    assert any("二分拆批请求预算已耗尽" in r.message for r in caplog.records)
+
+
+def test_do10_def03_warning_logs_redact_raw_api_key(monkeypatch, caplog):
+    raw_secret = "THS_RAW_UNLABELED_KEY_ABCDEF987654"
+    monkeypatch.setenv("MY_STOCK_THS_MIN_INTERVAL_SEC", "0")
+    monkeypatch.setattr(ths, "INDEX_RETRY_COOLDOWNS", (0, 0))
+    monkeypatch.setattr(ths, "secret", lambda k: raw_secret)
+
+    def fake_items_leak(path, **params):
+        if path.endswith("catalog/ths-index-list"):
+            if params.get("tag") == "industry":
+                return [{"thscode": "885901.TI", "name": "脱敏测试"}]
+            raise RuntimeError(f"bare key leak {raw_secret} in catalog")
+        if path.endswith("prices/historical-batch"):
+            if "000001.SH" in params["thscodes"]:
+                return [
+                    {"thscode": c, "item": [_make_bar(DAY)]}
+                    for c in params["thscodes"].split(",")
+                ]
+            raise RuntimeError(f"bare key leak {raw_secret} in batch")
+        if path.endswith("constituents/ths-stock-list"):
+            raise RuntimeError(f"bare key leak {raw_secret} in constituent")
+        raise AssertionError(path)
+
+    monkeypatch.setattr(ths, "items", fake_items_leak)
+    with db.market() as m:
+        m.execute("delete from index_daily_bars")
+        with caplog.at_level(logging.WARNING, logger="my_stock"):
+            ths.indexes(m, DAY)
+        # Seed 20 bars for 1 sector so leaders() attempts constituent sync and logs warning
+        open_20 = _seed_trading_days(m, DAY, 20)
+        for d_str in open_20:
+            m.execute(
+                "insert or replace into index_daily_bars values (?,?,?,?,?,?,?,?,?,?)",
+                [
+                    "885901.TI",
+                    "脱敏测试",
+                    "INDUSTRY",
+                    d_str,
+                    1000,
+                    1010,
+                    990,
+                    1005,
+                    1e5,
+                    1e8,
+                ],
+            )
+        with caplog.at_level(logging.WARNING, logger="my_stock"):
+            ths.leaders(m, DAY, set(), refresh=True)
+
+    joined = "\n".join(r.getMessage() for r in caplog.records)
+    assert joined
+    assert raw_secret not in joined
+
+
+@pytest.mark.parametrize(
+    ("raw_env", "expected"),
+    [
+        ("inf", 0.16),
+        ("-inf", 0.16),
+        ("nan", 0.16),
+        ("NaN", 0.16),
+        ("not-a-number", 0.16),
+        ("", 0.16),
+        ("-3.5", 0.0),
+        ("0", 0.0),
+        ("0.25", 0.25),
+        ("5.0", 5.0),
+        ("999.0", 5.0),
+    ],
+)
+def test_do10_def04_min_interval_sec_finite_and_clamped(monkeypatch, raw_env, expected):
+    monkeypatch.setattr(ths, "THS_MIN_INTERVAL_SEC", 0.16)
+    monkeypatch.setenv("MY_STOCK_THS_MIN_INTERVAL_SEC", raw_env)
+    val = ths._min_interval_sec()
+    assert math.isfinite(val)
+    assert 0.0 <= val <= 5.0
+    assert val == pytest.approx(expected)
+
+
+def test_do10_def05_parse_retry_after_numeric_and_http_date():
+    def _resp(header_val):
+        req = httpx.Request("GET", "https://fuyao.aicubes.cn/api/test")
+        headers = {} if header_val is None else {"Retry-After": header_val}
+        return httpx.Response(429, headers=headers, request=req)
+
+    # Numeric values
+    assert ths._parse_retry_after(_resp("0")) == 0.0
+    assert ths._parse_retry_after(_resp("1.5")) == 1.5
+    assert ths._parse_retry_after(_resp("-5")) == 0.0
+    assert ths._parse_retry_after(_resp("99999")) == 10.0
+
+    # Non-finite / empty / invalid values -> None
+    for bad in (None, "", "   ", "inf", "-inf", "nan", "NaN", "not-a-date"):
+        assert ths._parse_retry_after(_resp(bad)) is None
+
+    # Future HTTP-date within [0, 10]
+    future_4s = datetime.now(timezone.utc) + timedelta(seconds=4)
+    parsed_future = ths._parse_retry_after(
+        _resp(format_datetime(future_4s, usegmt=True))
+    )
+    assert parsed_future is not None
+    assert 1.0 <= parsed_future <= 5.0
+
+    # Far future HTTP-date clamped to 10.0
+    future_1h = datetime.now(timezone.utc) + timedelta(hours=1)
+    assert (
+        ths._parse_retry_after(_resp(format_datetime(future_1h, usegmt=True))) == 10.0
+    )
+
+    # Past HTTP-date clamped to 0.0
+    past_1m = datetime.now(timezone.utc) - timedelta(minutes=1)
+    assert ths._parse_retry_after(_resp(format_datetime(past_1m, usegmt=True))) == 0.0
+
+    # Naive HTTP-date (no timezone token) safely treated as UTC without raising
+    naive_past = "Wed, 21 Oct 2020 07:28:00"
+    assert ths._parse_retry_after(_resp(naive_past)) == 0.0
+
+
+def test_do10_leaders_long_holiday_15d_fallback(caplog):
+    assert ths.LEADER_FALLBACK_LOOKBACK_DAYS == 15
+    with db.market() as m:
+        m.execute("delete from index_daily_bars")
+        m.execute("delete from sector_constituents")
+
+        # Simulate a 11-calendar-day holiday (e.g., Spring Festival / National Day):
+        # pre_holiday_day = 2026-12-05 (11 calendar days before DAY=2026-12-16)
+        pre_holiday_end = "2026-12-04"  # 12 calendar days before 2026-12-16 (within 15d, outside old 7d!)
+        pre_days_20 = _seed_trading_days(m, pre_holiday_end, 20)
+        assert len(pre_days_20) == 20
+        assert (
+            date.fromisoformat(DAY) - date.fromisoformat(pre_days_20[-1])
+        ).days == 12
+
+        # Seed 55 complete sectors on pre-holiday day
+        for idx in range(55):
+            code = f"889{idx:03d}.TI"
+            name = f"长假前板块{idx}"
+            for d_i, d_str in enumerate(pre_days_20):
+                close = 1000.0 + d_i * (1.0 + idx * 0.2)
+                m.execute(
+                    "insert or replace into index_daily_bars values (?,?,?,?,?,?,?,?,?,?)",
+                    [
+                        code,
+                        name,
+                        "INDUSTRY",
+                        d_str,
+                        close,
+                        close,
+                        close,
+                        close,
+                        1e5,
+                        1e8,
+                    ],
+                )
+            m.execute(
+                "insert or replace into sector_constituents values (?,?,?,?)",
+                [code, name, f"689{idx:03d}.SH", pre_days_20[-1]],
+            )
+
+        # First post-holiday trading day collapses: only 5 lowest-momentum sectors receive DAY bar
+        for idx in range(5):
+            code = f"889{idx:03d}.TI"
+            m.execute(
+                "insert or replace into index_daily_bars values (?,?,?,?,?,?,?,?,?,?)",
+                [
+                    code,
+                    f"长假前板块{idx}",
+                    "INDUSTRY",
+                    DAY,
+                    1010,
+                    1010,
+                    1010,
+                    1010,
+                    1e5,
+                    1e8,
+                ],
+            )
+
+        with caplog.at_level(logging.WARNING, logger="my_stock"):
+            res = ths.leaders(m, DAY, set(), refresh=False)
+
+        assert "689054.SH" in res
+        assert res["689054.SH"][0] == "长假前板块54"
+        assert any(
+            "当日有效板块数坍塌" in r.message
+            and f"fallback_day={pre_days_20[-1]}" in r.message
+            and "fallback_count=55" in r.message
+            for r in caplog.records
+        )

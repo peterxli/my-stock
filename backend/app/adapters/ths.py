@@ -10,7 +10,9 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from itertools import batched
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -27,30 +29,93 @@ BROAD = {"000001.SH": ("上证指数", "BROAD"), "000300.SH": ("沪深300", "BRO
 RETRY_DELAYS = (0, 0.5, 1.5, 3.0)
 RETRY_AFTER_MAX_SEC = 10.0
 THS_MIN_INTERVAL_SEC = 0.16
+THS_MIN_INTERVAL_MAX_SEC = 5.0
 INDEX_RETRY_COOLDOWNS = (1.5, 3.0)
 INDEX_MAX_WORKERS = 2
+INDEX_BISECT_MAX_REQUESTS = 24
+INDEX_RETRY_BUDGET_SEC = 240.0
 LEADER_COLLAPSE_THRESHOLD = 20
 LEADER_FALLBACK_MIN_SECTORS = 50
-LEADER_FALLBACK_LOOKBACK_DAYS = 7
+LEADER_FALLBACK_LOOKBACK_DAYS = 15
 _SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000
 _LOG = logging.getLogger("my_stock")
 _THROTTLE_LOCK = threading.Lock()
 _LAST_REQUEST_AT = 0.0
-_BAD_CODE_RE = re.compile(r"code=(3001|3004)\b")
+_SINGLE_ATTEMPT_TLS = threading.local()
+_BAD_CODE_RE = re.compile(r"(?<![A-Za-z0-9_])code=(3001|3004)(?!\d)")
+_NON_BISECT_RE = re.compile(
+    r"(?:\bHTTP\s*(?:429|5\d\d)\b|(?<![A-Za-z0-9_])code=(?:4001|5001|5002|5003)(?!\d)|同花顺未配置)",
+    re.IGNORECASE,
+)
 _LEADER_RANKS_SQL = """with b as (select *,row_number() over(partition by index_code order by trade_date desc) n from index_daily_bars where trade_date<=? and index_type!='BROAD')
  select index_code,index_name,max(close) filter(n=1) latest,max(close) filter(n=6) p5,
  max(close) filter(n=11) p10,sum(turnover::decimal(24,2)) filter(n<=5) t5,sum(turnover::decimal(24,2)) t20
  from b where n<=20 group by 1,2 having count(*)=20 and max(trade_date)=?"""
 
 
+class ThsApiError(ValueError):
+    """Structured THS API error preserving business code and transport classification."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        ths_code: int | None = None,
+        http_status: int | None = None,
+        is_network: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.ths_code = ths_code
+        self.http_status = http_status
+        self.is_network = is_network
+
+
+@contextmanager
+def _single_attempt_request():
+    prev = bool(getattr(_SINGLE_ATTEMPT_TLS, "enabled", False))
+    _SINGLE_ATTEMPT_TLS.enabled = True
+    try:
+        yield
+    finally:
+        _SINGLE_ATTEMPT_TLS.enabled = prev
+
+
+def _ths_extra_secrets(explicit_key: str | None = None) -> list[str]:
+    secrets: list[str] = []
+    if explicit_key:
+        secrets.append(str(explicit_key))
+    try:
+        current_key = secret("ths_api_key")
+        if current_key:
+            key_str = str(current_key)
+            if key_str not in secrets:
+                secrets.append(key_str)
+    except Exception:
+        pass
+    return secrets
+
+
+def _sanitize_exc(exc: Exception, explicit_key: str | None = None) -> str:
+    return sanitize(
+        f"{type(exc).__name__}: {exc}",
+        extra_secrets=_ths_extra_secrets(explicit_key),
+    )
+
+
 def _min_interval_sec() -> float:
+    max_sec = float(THS_MIN_INTERVAL_MAX_SEC)
     raw = os.getenv("MY_STOCK_THS_MIN_INTERVAL_SEC")
     if raw is not None and raw.strip() != "":
         try:
-            return max(0.0, float(raw))
+            val = float(raw.strip())
+            if math.isfinite(val):
+                return min(max(0.0, val), max_sec)
         except ValueError:
             pass
-    return max(0.0, float(THS_MIN_INTERVAL_SEC))
+    default_val = float(THS_MIN_INTERVAL_SEC)
+    if not math.isfinite(default_val):
+        return 0.16
+    return min(max(0.0, default_val), max_sec)
 
 
 def _throttle_wait() -> None:
@@ -74,17 +139,49 @@ def _parse_retry_after(resp) -> float | None:
     raw = headers.get("Retry-After")
     if raw is None:
         return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    max_sec = float(RETRY_AFTER_MAX_SEC)
     try:
-        val = float(str(raw).strip())
+        val = float(text)
     except (TypeError, ValueError):
+        val = None
+    if val is not None:
+        if not math.isfinite(val):
+            return None
+        return min(max(0.0, val), max_sec)
+    try:
+        dt = parsedate_to_datetime(text)
+    except Exception:
         return None
-    if not math.isfinite(val) or val < 0:
+    if dt is None:
         return None
-    return min(val, float(RETRY_AFTER_MAX_SEC))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    delta = (dt.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+    if not math.isfinite(delta):
+        return None
+    return min(max(0.0, delta), max_sec)
 
 
 def _is_bad_code_error(exc: Exception) -> bool:
-    return bool(_BAD_CODE_RE.search(str(exc)))
+    if isinstance(exc, (httpx.HTTPError, TimeoutError, ConnectionError, OSError)):
+        return False
+    if isinstance(exc, ThsApiError):
+        if exc.is_network:
+            return False
+        if exc.http_status is not None and (
+            exc.http_status == 429 or exc.http_status >= 500
+        ):
+            return False
+        if exc.ths_code is not None:
+            return exc.ths_code in (3001, 3004)
+        return False
+    msg = str(exc)
+    if _NON_BISECT_RE.search(msg):
+        return False
+    return bool(_BAD_CODE_RE.search(msg))
 
 
 def _extract_url_secrets(url):
@@ -132,9 +229,13 @@ def get(path, **params):
     if not key:
         raise ValueError("同花顺未配置")
     is_snapshot = path.endswith("prices/snapshot")
-    delays = (0,) if is_snapshot else RETRY_DELAYS
+    single_attempt = is_snapshot or bool(getattr(_SINGLE_ATTEMPT_TLS, "enabled", False))
+    delays = (0,) if single_attempt else RETRY_DELAYS
     timeout = 4 if is_snapshot else 15
     last_reason = "同花顺数据暂不可用"
+    last_ths_code: int | None = None
+    last_http_status: int | None = None
+    last_is_network = False
     next_delay: float | None = None
     for attempt, delay in enumerate(delays):
         sleep_sec = delay if next_delay is None else next_delay
@@ -150,8 +251,11 @@ def get(path, **params):
             )
             if resp.status_code in (429, 502, 503, 504):
                 last_reason = f"同花顺接口限流或异常(HTTP {resp.status_code})"
+                last_http_status = resp.status_code
+                last_ths_code = None
+                last_is_network = False
                 if attempt < len(delays) - 1:
-                    if resp.status_code == 429 and not is_snapshot:
+                    if resp.status_code == 429 and not single_attempt:
                         retry_after = _parse_retry_after(resp)
                         if retry_after is not None:
                             next_delay = retry_after
@@ -161,19 +265,27 @@ def get(path, **params):
             r = resp.json()
         except (httpx.TimeoutException, httpx.RequestError) as exc:
             last_reason = f"同花顺网络异常({type(exc).__name__}): {exc}"
+            last_http_status = None
+            last_ths_code = None
+            last_is_network = True
             if attempt < len(delays) - 1:
                 continue
             break
         except httpx.HTTPStatusError as exc:
-            code = exc.response.status_code if exc.response is not None else "unknown"
-            raise ValueError(
-                sanitize(f"同花顺HTTP错误({code}): {exc}", extra_secrets=[key])
+            status_code = exc.response.status_code if exc.response is not None else None
+            code_label = status_code if status_code is not None else "unknown"
+            raise ThsApiError(
+                sanitize(
+                    f"同花顺HTTP错误({code_label}): {exc}",
+                    extra_secrets=_ths_extra_secrets(key),
+                ),
+                http_status=status_code,
             ) from None
         except Exception as exc:
-            raise ValueError(
+            raise ThsApiError(
                 sanitize(
                     f"同花顺响应解析失败({type(exc).__name__}): {exc}",
-                    extra_secrets=[key],
+                    extra_secrets=_ths_extra_secrets(key),
                 )
             ) from None
 
@@ -182,9 +294,20 @@ def get(path, **params):
             return r.get("data")
         biz_msg = r.get("message", "")
         last_reason = f"同花顺接口错误(code={biz_code}): {biz_msg}"
-        if biz_code not in (4001, 5001, 5002, 5003):
+        try:
+            last_ths_code = int(biz_code) if biz_code is not None else None
+        except (TypeError, ValueError):
+            last_ths_code = None
+        last_http_status = None
+        last_is_network = False
+        if last_ths_code not in (4001, 5001, 5002, 5003):
             break
-    raise ValueError(sanitize(last_reason, extra_secrets=[key]))
+    raise ThsApiError(
+        sanitize(last_reason, extra_secrets=_ths_extra_secrets(key)),
+        ths_code=last_ths_code,
+        http_status=last_http_status,
+        is_network=last_is_network,
+    )
 
 
 def items(path, **params):
@@ -740,7 +863,7 @@ def fundamentals(m, codes, day):
             failed_codes.update(group)
             _LOG.warning(
                 "[funnel:fundamentals] 估值快照批查询降级: %s",
-                sanitize(f"{type(exc).__name__}: {exc}"),
+                _sanitize_exc(exc),
             )
 
     profits = {}
@@ -760,7 +883,7 @@ def fundamentals(m, codes, day):
         except Exception as exc:
             _LOG.warning(
                 "[funnel:fundamentals] 利润表批查询降级: %s",
-                sanitize(f"{type(exc).__name__}: {exc}"),
+                _sanitize_exc(exc),
             )
             return False, group, []
 
@@ -779,7 +902,7 @@ def fundamentals(m, codes, day):
                 _LOG.warning(
                     "[funnel:fundamentals] 个股公告查询降级 code=%s err=%s",
                     code,
-                    sanitize(f"{type(exc).__name__}: {exc}"),
+                    _sanitize_exc(exc),
                 )
                 return code, None
 
@@ -850,6 +973,7 @@ def fundamentals(m, codes, day):
 
 
 def indexes(m, day):
+    started_at = time.monotonic()
     catalog = BROAD.copy()
     for tag, kind in [("industry", "INDUSTRY"), ("cn_concept", "CONCEPT")]:
         try:
@@ -865,7 +989,7 @@ def indexes(m, day):
             _LOG.warning(
                 "[eod_sync:indexes] 拉取板块目录降级 tag=%s err=%s",
                 tag,
-                sanitize(f"{type(exc).__name__}: {exc}"),
+                _sanitize_exc(exc),
             )
 
     existing = {
@@ -929,15 +1053,47 @@ def indexes(m, day):
                 )
         return batch_records
 
+    bisect_lock = threading.Lock()
+    bisect_used = 0
+    bisect_budget_warned = False
+
+    def _budget_exceeded() -> bool:
+        return (time.monotonic() - started_at) >= float(INDEX_RETRY_BUDGET_SEC)
+
+    def _consume_bisect_budget() -> bool:
+        nonlocal bisect_used, bisect_budget_warned
+        with bisect_lock:
+            if bisect_used >= INDEX_BISECT_MAX_REQUESTS:
+                should_warn = not bisect_budget_warned
+                bisect_budget_warned = True
+                if should_warn:
+                    _LOG.warning(
+                        "[eod_sync:indexes] 板块指数二分拆批请求预算已耗尽，停止继续拆批 budget=%d",
+                        INDEX_BISECT_MAX_REQUESTS,
+                    )
+                return False
+            bisect_used += 1
+            return True
+
     def _fetch_with_bisect(group):
+        if _budget_exceeded() or not _consume_bisect_budget():
+            return [], list(group)
         try:
-            return fetch_group_raw(group), []
+            with _single_attempt_request():
+                return fetch_group_raw(group), []
         except Exception as exc:
             if len(group) <= 1:
                 _LOG.warning(
                     "[eod_sync:indexes] 单板块指数补拉失败 code=%s err=%s",
                     group[0] if group else "",
-                    sanitize(f"{type(exc).__name__}: {exc}"),
+                    _sanitize_exc(exc),
+                )
+                return [], list(group)
+            if not _is_bad_code_error(exc):
+                _LOG.warning(
+                    "[eod_sync:indexes] 二分探测遇非坏代码异常，立即停止拆批 size=%d err=%s",
+                    len(group),
+                    _sanitize_exc(exc),
                 )
                 return [], list(group)
             return _bisect_children(group)
@@ -973,7 +1129,7 @@ def indexes(m, day):
                     _LOG.warning(
                         "[eod_sync:indexes] 板块指数首轮批量拉取失败，加入补拉队列 size=%d err=%s",
                         len(group),
-                        sanitize(f"{type(exc).__name__}: {exc}"),
+                        _sanitize_exc(exc),
                     )
                     pending_groups.append((group, exc))
 
@@ -981,32 +1137,51 @@ def indexes(m, day):
     for round_idx, cooldown in enumerate(cooldowns):
         if not pending_groups:
             break
+        if _budget_exceeded():
+            _LOG.warning(
+                "[eod_sync:indexes] 板块指数补拉达到时间预算上限，停止后续重试 remaining=%d",
+                len(pending_groups),
+            )
+            break
         if cooldown > 0:
             time.sleep(cooldown)
         is_last_round = round_idx == len(cooldowns) - 1
         next_pending: list[tuple[tuple[str, ...], Exception]] = []
         for group, prev_exc in pending_groups:
+            if _budget_exceeded():
+                next_pending.append((group, prev_exc))
+                continue
             retried_batches += 1
-            if _is_bad_code_error(prev_exc) and len(group) > 1:
-                recs, bad = _bisect_children(group)
-                all_records.extend(recs)
-                if bad:
-                    failed_batches += 1
-                    failed_codes.extend(bad)
+            if _is_bad_code_error(prev_exc):
+                if len(group) > 1:
+                    recs, bad = _bisect_children(group)
+                    all_records.extend(recs)
+                    if bad:
+                        failed_batches += 1
+                        failed_codes.extend(bad)
+                    else:
+                        ok_batches += 1
                 else:
-                    ok_batches += 1
+                    _LOG.warning(
+                        "[eod_sync:indexes] 单板块指数命中坏代码，跳过重试 code=%s err=%s",
+                        group[0] if group else "",
+                        _sanitize_exc(prev_exc),
+                    )
+                    failed_batches += 1
+                    failed_codes.extend(group)
                 continue
             try:
-                batch_records = fetch_group_raw(group)
+                with _single_attempt_request():
+                    batch_records = fetch_group_raw(group)
                 all_records.extend(batch_records)
                 ok_batches += 1
             except Exception as exc:
-                if (_is_bad_code_error(exc) or is_last_round) and len(group) > 1:
+                if _is_bad_code_error(exc) and len(group) > 1:
                     _LOG.warning(
-                        "[eod_sync:indexes] 板块指数补拉持续失败或命中坏代码，执行二分拆批 size=%d round=%d err=%s",
+                        "[eod_sync:indexes] 板块指数命中坏代码，执行二分拆批 size=%d round=%d err=%s",
                         len(group),
                         round_idx + 1,
-                        sanitize(f"{type(exc).__name__}: {exc}"),
+                        _sanitize_exc(exc),
                     )
                     recs, bad = _bisect_children(group)
                     all_records.extend(recs)
@@ -1019,7 +1194,7 @@ def indexes(m, day):
                     _LOG.warning(
                         "[eod_sync:indexes] 板块指数最终补拉失败 codes=%s err=%s",
                         ",".join(group),
-                        sanitize(f"{type(exc).__name__}: {exc}"),
+                        _sanitize_exc(exc),
                     )
                     failed_batches += 1
                     failed_codes.extend(group)
@@ -1087,7 +1262,8 @@ def leaders(m, day, hot, refresh=False):
             cand_ranks = rows(m, _LEADER_RANKS_SQL, cand_day, cand_day)
             if len(cand_ranks) >= LEADER_FALLBACK_MIN_SECTORS:
                 _LOG.warning(
-                    "[eod_sync:leaders] 当日有效板块数坍塌，回退至前序完整交易日 day=%s collapsed_count=%d fallback_day=%s fallback_count=%d",
+                    "[eod_sync:leaders] 当日有效板块数坍塌，回退至近%d自然日内前序完整交易日 day=%s collapsed_count=%d fallback_day=%s fallback_count=%d",
+                    LEADER_FALLBACK_LOOKBACK_DAYS,
                     day,
                     len(ranks),
                     cand_day,
@@ -1146,7 +1322,7 @@ def leaders(m, day, hot, refresh=False):
                 _LOG.warning(
                     "[eod_sync:indexes] 板块成分股同步降级，回退本地缓存 code=%s err=%s",
                     code,
-                    sanitize(f"{type(exc).__name__}: {exc}"),
+                    _sanitize_exc(exc),
                 )
             _LOG.warning(
                 "[eod_sync:indexes] 板块成分股补拉存在降级 day=%s total=%d failed_count=%d",
