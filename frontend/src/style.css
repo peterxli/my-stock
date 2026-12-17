@@ -184,6 +184,11 @@ button:disabled {
   opacity: 0.57;
   cursor: default;
 }
+input:disabled {
+  opacity: 0.65;
+  background: var(--bg);
+  cursor: not-allowed;
+}
 input[type="checkbox"] {
   width: 17px;
   height: 17px;
@@ -195,7 +200,7 @@ input::placeholder {
   color: var(--muted);
 }
 input.short {
-  width: 78px;
+  width: 92px;
 }
 label {
   font-size: 13px;
@@ -458,6 +463,22 @@ dialog::backdrop {
 }
 dialog .numbers {
   margin: 14px 0;
+}
+.fee-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 10px 0;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--bg);
+  cursor: pointer;
+  line-height: 1.45;
+}
+.fee-toggle input[type="checkbox"] {
+  flex: 0 0 auto;
+  margin: 2px 0 0;
 }
 pre {
   white-space: pre-wrap;

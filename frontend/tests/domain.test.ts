@@ -28,6 +28,9 @@ import {
   briefs,
   validUrl,
   webhookError,
+  priceValid,
+  checkPrice,
+  checkMoney,
 } from "../src/rules";
 const spec = parse(
   readFileSync(
@@ -108,8 +111,8 @@ describe("实盘", () => {
       Object.keys(
         validate({
           ...buy,
-          price: "10.001",
-          targetProfitPrice: "9",
+          price: "10.00001",
+          targetProfitPrice: "9.00001",
           note: "长".repeat(101),
           tradeDate: "2099-01-01",
         }),
@@ -122,12 +125,119 @@ describe("实盘", () => {
         "tradeDate",
       ]),
     ));
+  it("4位小数价格校验与精准报错文案", () => {
+    expect(priceValid("5.5905")).toBe(true);
+    expect(priceValid("10")).toBe(true);
+    expect(priceValid("10.5")).toBe(true);
+    expect(priceValid("10.55")).toBe(true);
+    expect(priceValid("10.555")).toBe(true);
+    expect(priceValid("5.59051")).toBe(false);
+    expect(priceValid("0")).toBe(false);
+    expect(priceValid("-1")).toBe(false);
+    expect(priceValid("")).toBe(false);
+
+    expect(checkPrice("5.5905")).toBeUndefined();
+    expect(checkPrice("5.59051")).toBe("价格最多支持 4 位小数");
+    expect(checkPrice("0.00001")).toBe("价格最多支持 4 位小数");
+    for (const bad of ["", "0", "0.00000", "-1", "-5.59051", "abc"]) {
+      expect(checkPrice(bad)).toBe("请填写大于 0 的成交价格");
+    }
+    expect(checkPrice("0", "铁律止损价")).toBe("请填写大于 0 的铁律止损价");
+
+    expect(
+      validate({
+        ...buy,
+        price: "5.5905",
+        stopLossPrice: "5.1992",
+        targetProfitPrice: "6.3732",
+        totalFeeOverride: "0.00",
+      }),
+    ).toEqual({});
+    expect(validate({ ...buy, price: "5.59051" }).price).toBe(
+      "价格最多支持 4 位小数",
+    );
+    for (const bad of ["0", "-1", ""]) {
+      expect(validate({ ...buy, price: bad }).price).toBe(
+        "请填写大于 0 的成交价格",
+      );
+    }
+    expect(
+      validate({
+        ...buy,
+        price: "5.5905",
+        stopLossPrice: "5.20051",
+        targetProfitPrice: "6.3732",
+      }).stopLossPrice,
+    ).toBe("价格最多支持 4 位小数");
+    expect(
+      validate({
+        ...buy,
+        price: "5.5905",
+        stopLossPrice: "5.1992",
+        targetProfitPrice: "6.20051",
+      }).targetProfitPrice,
+    ).toBe("价格最多支持 4 位小数");
+    expect(
+      validate({
+        ...buy,
+        price: "5.5905",
+        stopLossPrice: "5.5905",
+        targetProfitPrice: "5.5905",
+      }),
+    ).toMatchObject({
+      stopLossPrice: "铁律止损价必须低于本次买入成交价",
+      targetProfitPrice: "第一目标止盈价必须高于本次买入成交价",
+    });
+    expect(
+      validate({ ...buy, totalFeeOverride: "1.234" }).totalFeeOverride,
+    ).toBe("金额最多支持 2 位小数");
+    expect(
+      validate({ ...buy, totalFeeOverride: "0.000" }).totalFeeOverride,
+    ).toBe("金额最多支持 2 位小数");
+    expect(validate({ ...buy, totalFeeOverride: "-1" }).totalFeeOverride).toBe(
+      "请填写非负税费",
+    );
+  });
+  it("4位小数及低价股默认风险线", () => {
+    const cfg = { defaultStopLossPct: "7", minRrRatio: "2" } as SettingsDto;
+    for (const p of ["5.5905", "0.5005", "0.0002"]) {
+      const out = lines(p, cfg);
+      expect(priceValid(out.stopLossPrice)).toBe(true);
+      expect(priceValid(out.targetProfitPrice)).toBe(true);
+      expect(Number(out.stopLossPrice)).toBeLessThan(Number(p));
+      expect(Number(out.targetProfitPrice)).toBeGreaterThan(Number(p));
+    }
+    expect(lines("5.5905", cfg)).toEqual({
+      stopLossPrice: "5.1992",
+      targetProfitPrice: "6.3732",
+    });
+  });
 });
 describe("配置", () => {
   it("至少一个板块", () =>
     expect(checkSettings({}).boardMainEnabled).toBe(
       "请至少保留开启一个 A 股板块",
     ));
+  it("本金金额精度校验", () => {
+    expect(
+      checkMoney("100000.123", {
+        allowZero: false,
+        invalidMessage: "请填写大于 0 的实盘总本金",
+      }),
+    ).toBe("金额最多支持 2 位小数");
+    expect(
+      checkSettings({ totalCapital: "100000.123", boardMainEnabled: true })
+        .totalCapital,
+    ).toBe("金额最多支持 2 位小数");
+    expect(
+      checkSettings({ totalCapital: "0.000", boardMainEnabled: true })
+        .totalCapital,
+    ).toBe("请填写大于 0 的实盘总本金");
+    expect(
+      checkSettings({ totalCapital: "100000.12", boardMainEnabled: true })
+        .totalCapital,
+    ).toBeUndefined();
+  });
   it.each([
     "ftp://host",
     "http:host",
