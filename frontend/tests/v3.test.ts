@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createApp, defineComponent, h, type App, type Component } from "vue";
 import { createPinia } from "pinia";
 import {
@@ -21,6 +23,7 @@ import {
   paperMatchActions,
   pickStyleLabel,
   pickStyles,
+  signals,
   stageStatusLabel,
   strategyStyleLabel,
   strategyStyles,
@@ -225,6 +228,27 @@ describe("V3.0 中文枚举映射与防御性兜底", () => {
       "仅沪深主板 60/00 · 每日精选 100% 可买",
     );
     expect(formatBoardsBadge(["MAIN", "CHINEXT"])).toContain("沪深主板 / 创业板");
+    expect(signals.BREAKOUT_BUY).toBe("突破买点");
+    expect(cn("BREAKOUT_BUY")).toBe("突破买点");
+    expect(`${cn("BUY")} · ${cn("BREAKOUT_BUY")}`).toBe("买入 · 突破买点");
+  });
+
+  it("五步漏斗激活态样式具备浅/深双主题高对比度前景色与子元素继承规则", () => {
+    const cssPath = existsSync(resolve(process.cwd(), "src/style.css"))
+      ? resolve(process.cwd(), "src/style.css")
+      : resolve(process.cwd(), "frontend/src/style.css");
+    const css = readFileSync(cssPath, "utf8");
+    expect(css).toMatch(
+      /\.v3-funnel-step\.n-button--primary-type\s*\{[\s\S]*--n-text-color:\s*#ffffff[\s\S]*color:\s*#ffffff/,
+    );
+    expect(css).toMatch(
+      /\.dark\s+\.v3-funnel-step\.n-button--primary-type\s*\{[\s\S]*--n-text-color:\s*#022c22[\s\S]*color:\s*#022c22/,
+    );
+    expect(css).toContain(".v3-funnel-step.n-button--primary-type .metric-value");
+    expect(css).toContain(".v3-funnel-step.n-button--primary-type .muted-text");
+    expect(css).toMatch(
+      /\.v3-funnel-step\.n-button--primary-type\s+\.metric-value,[\s\S]*?\.v3-funnel-step\.n-button--primary-type\s+\.muted-text\s*\{[\s\S]*?color:\s*inherit;/,
+    );
   });
 });
 
@@ -627,6 +651,36 @@ describe("Paper.vue 与 Backtest.vue V3.0 双风格联动", () => {
           },
         });
       }
+      if (url.includes("/paper/trades")) {
+        return Response.json({
+          code: "OK",
+          data: {
+            items: [
+              {
+                id: 101,
+                tradeDate: "2026-12-18",
+                code: "601899",
+                name: "紫金矿业",
+                side: "BUY",
+                triggerReason: "BREAKOUT_BUY",
+                matchMode: "INTRADAY_LIVE",
+                pickStyle: "BREAKOUT",
+                entryTempLevel: "GREEN",
+                price: "18.50",
+                shares: 1000,
+                grossAmount: "18500.00",
+                totalFee: "5.00",
+                stopLossPrice: "17.40",
+                realizedNetPnl: null,
+                returnPct: null,
+              },
+            ],
+            total: 1,
+            page: 1,
+            pageSize: 50,
+          },
+        });
+      }
       return Response.json({ code: "OK", data: { items: [], total: 0, page: 1, pageSize: 50 } });
     });
 
@@ -637,7 +691,10 @@ describe("Paper.vue 与 Backtest.vue V3.0 双风格联动", () => {
     );
     expect(root.textContent).toContain("跳空过高放弃");
     expect(root.textContent).toContain("一键重置 10 万起点");
+    expect(root.textContent).toContain("买入 · 突破买点");
     expect(root.textContent).not.toContain("SKIPPED_GAP_TOO_HIGH");
+    expect(root.textContent).not.toContain("BREAKOUT_BUY");
+    expect(root.textContent).not.toContain("买入 · 其他");
   });
 
   it("回测器提交 V3 风格与动态止损走廊参数并渲染双风格对照", async () => {

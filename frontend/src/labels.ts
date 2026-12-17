@@ -69,6 +69,7 @@ export const signals = {
   TIME_STOP: "时间止损",
   POSITIVE_NEWS: "突发利好",
   LOW_BUY: "低吸买点",
+  BREAKOUT_BUY: "突破买点",
   BRIEF_PREMARKET: "盘前速览",
   BRIEF_CLOSE: "收盘小结",
   BRIEF_PLAN: "盘后选股",
