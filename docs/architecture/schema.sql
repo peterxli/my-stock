@@ -369,7 +369,7 @@ CREATE TABLE IF NOT EXISTS alert_logs (
     trade_date          TEXT    NOT NULL,
     triggered_at        TEXT    NOT NULL,
     level               TEXT    NOT NULL CHECK (level IN ('RED', 'ORANGE', 'GREEN', 'BLUE')),
-    queue_type          TEXT    NOT NULL CHECK (queue_type IN ('PORTFOLIO', 'WATCHLIST', 'MARKET', 'BRIEF', 'SYSTEM')),
+    queue_type          TEXT    NOT NULL CHECK (queue_type IN ('PORTFOLIO', 'WATCHLIST', 'MARKET', 'BRIEF', 'SYSTEM', 'RADAR')),
     code                TEXT    NULL,
     name                TEXT    NULL,
     signal_type         TEXT    NOT NULL,                              -- STOP_LOSS | NEGATIVE_NEWS | MARKET_RED | TARGET_PROFIT | TRAILING_STOP | TIME_STOP | POSITIVE_NEWS | LOW_BUY | BRIEF_* | EX_DIVIDEND | OPS_*
@@ -454,6 +454,255 @@ CREATE INDEX IF NOT EXISTS idx_job_logs_recent ON system_job_logs(created_at DES
 INSERT OR IGNORE INTO system_settings (id) VALUES (1);
 INSERT OR IGNORE INTO paper_account (id) VALUES (1);
 
+-- =============================================================================
+-- PART 1B: V2.0 全球视野·产业风口与逻辑催化雷达 SQLite OLTP 增量表（Expand-Only，零侵入 V1.0）
+-- =============================================================================
+
+-- 21. V2.0 全球视野与风口雷达配置表（单行 id=1，与 V1.0 system_settings 物理隔离零风险）
+CREATE TABLE IF NOT EXISTS radar_settings (
+    id                          INTEGER PRIMARY KEY CHECK (id = 1),
+    yahoo_enabled               INTEGER NOT NULL DEFAULT 1,
+    sec_enabled                 INTEGER NOT NULL DEFAULT 1,
+    sec_user_agent              TEXT    NOT NULL DEFAULT '',
+    rss_enabled                 INTEGER NOT NULL DEFAULT 1,
+    akshare_enabled             INTEGER NOT NULL DEFAULT 1,
+    us_tech_symbols_json        TEXT    NOT NULL DEFAULT '["^SOX","NVDA","AAPL","TSLA","MU","TSM","MSFT","META","AMZN"]',
+    premarket_batch_time        TEXT    NOT NULL DEFAULT '08:45',
+    postmarket_batch_time       TEXT    NOT NULL DEFAULT '15:45',
+    intraday_interval_min       INTEGER NOT NULL DEFAULT 15,
+    s_tier_push_enabled         INTEGER NOT NULL DEFAULT 1,
+    s_tier_daily_limit          INTEGER NOT NULL DEFAULT 3,
+    commodity_1d_pct_threshold  TEXT    NOT NULL DEFAULT '2.5',
+    commodity_5d_pct_threshold  TEXT    NOT NULL DEFAULT '5.0',
+    receipt_5d_drop_threshold   TEXT    NOT NULL DEFAULT '5.0',
+    crowding_overheat_pct       INTEGER NOT NULL DEFAULT 85,
+    crowding_window_days        INTEGER NOT NULL DEFAULT 120 CHECK (crowding_window_days IN (120, 250)),
+    high_pos_10d_pct            INTEGER NOT NULL DEFAULT 20,
+    high_pos_20d_pct            INTEGER NOT NULL DEFAULT 35,
+    unlock_ratio_threshold_pct  TEXT    NOT NULL DEFAULT '5.0',
+    earnings_blindbox_days      INTEGER NOT NULL DEFAULT 5,
+    updated_at                  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+-- 22. V2.0 全球权威财经与科技官网 RSS 源配置表
+CREATE TABLE IF NOT EXISTS radar_rss_sources (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    name                 TEXT    NOT NULL,
+    url                  TEXT    NOT NULL UNIQUE,
+    category             TEXT    NOT NULL DEFAULT 'GLOBAL_TECH',
+    is_preset            INTEGER NOT NULL DEFAULT 0,
+    enabled              INTEGER NOT NULL DEFAULT 1,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    last_ok_at           TEXT    NULL,
+    last_error_at        TEXT    NULL,
+    last_error_msg       TEXT    NULL,
+    created_at           TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    updated_at           TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+-- 23. V2.0 雷达批处理执行日志表
+CREATE TABLE IF NOT EXISTS radar_runs (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode                 TEXT    NOT NULL CHECK (mode IN ('PREMARKET', 'POSTMARKET', 'INTRADAY', 'FULL')),
+    status               TEXT    NOT NULL CHECK (status IN ('RUNNING', 'SUCCESS', 'PARTIAL', 'FAILED')),
+    raw_items_count      INTEGER NOT NULL DEFAULT 0,
+    filtered_items_count INTEGER NOT NULL DEFAULT 0,
+    noise_reduction_pct  TEXT    NOT NULL DEFAULT '0.00',
+    llm_calls_count      INTEGER NOT NULL DEFAULT 0,
+    events_created_count INTEGER NOT NULL DEFAULT 0,
+    alerts_sent_count    INTEGER NOT NULL DEFAULT 0,
+    error_message        TEXT    NULL,
+    started_at           TEXT    NOT NULL,
+    finished_at          TEXT    NULL
+);
+CREATE INDEX IF NOT EXISTS idx_radar_runs_started ON radar_runs(started_at DESC, id DESC);
+
+-- 24. V2.0 全球隔夜风向与汇率水龙头快照表
+CREATE TABLE IF NOT EXISTS radar_macro_snapshots (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_date       TEXT    NOT NULL,
+    captured_at      TEXT    NOT NULL,
+    regime           TEXT    NOT NULL CHECK (regime IN ('TAILWIND', 'NEUTRAL', 'HEADWIND')),
+    total_score      INTEGER NOT NULL DEFAULT 0,
+    cnh_rate         TEXT    NULL,
+    cnh_change_pct   TEXT    NULL,
+    cnh_direction    TEXT    NOT NULL DEFAULT 'UNKNOWN' CHECK (cnh_direction IN ('APPRECIATION', 'DEPRECIATION', 'FLAT', 'UNKNOWN')),
+    tnx_yield        TEXT    NULL,
+    tnx_change_bp    TEXT    NULL,
+    dxy_value        TEXT    NULL,
+    dxy_change_pct   TEXT    NULL,
+    hxc_change_pct   TEXT    NULL,
+    hstech_change_pct TEXT   NULL,
+    sox_change_pct   TEXT    NULL,
+    us_market_closed INTEGER NOT NULL DEFAULT 0,
+    us_tech_json     TEXT    NOT NULL DEFAULT '[]',
+    plain_summary    TEXT    NOT NULL DEFAULT '',
+    source_notes_json TEXT   NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS idx_radar_macro_date ON radar_macro_snapshots(trade_date DESC, id DESC);
+
+-- 25. V2.0 内外盘商品涨价与去库雷达信号表
+CREATE TABLE IF NOT EXISTS radar_commodity_signals (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_date           TEXT    NOT NULL,
+    symbol               TEXT    NOT NULL,
+    name                 TEXT    NOT NULL,
+    market_source        TEXT    NOT NULL CHECK (market_source IN ('YAHOO_GLOBAL', 'THS_FUTURES', 'AKSHARE_SPOT')),
+    latest_price         TEXT    NULL,
+    unit                 TEXT    NOT NULL DEFAULT '',
+    change_1d_pct        TEXT    NULL,
+    change_5d_pct        TEXT    NULL,
+    is_60d_high          INTEGER NOT NULL DEFAULT 0,
+    receipt_5d_change_pct TEXT   NULL,
+    basis_value          TEXT    NULL,
+    basis_status         TEXT    NOT NULL DEFAULT 'UNKNOWN' CHECK (basis_status IN ('PREMIUM', 'DISCOUNT', 'FLAT', 'UNKNOWN')),
+    resonance_level      TEXT    NOT NULL DEFAULT 'NORMAL' CHECK (resonance_level IN ('STRONG_RESONANCE', 'PRICE_WATCH', 'DESTOCK_LURK', 'NORMAL', 'DROP_WARN')),
+    benefit_sectors_json TEXT    NOT NULL DEFAULT '[]',
+    pressure_sectors_json TEXT   NOT NULL DEFAULT '[]',
+    holding_related      INTEGER NOT NULL DEFAULT 0,
+    data_delayed         INTEGER NOT NULL DEFAULT 0,
+    updated_at           TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    UNIQUE(trade_date, symbol)
+);
+CREATE INDEX IF NOT EXISTS idx_radar_commodity_date ON radar_commodity_signals(trade_date DESC, resonance_level);
+
+-- 26. V2.0 行业/概念板块拥挤度周期表
+CREATE TABLE IF NOT EXISTS radar_sector_crowding (
+    trade_date            TEXT    NOT NULL,
+    sector_code           TEXT    NOT NULL,
+    sector_name           TEXT    NOT NULL,
+    change_1d_pct         TEXT    NULL,
+    turnover              TEXT    NOT NULL DEFAULT '0.00',
+    market_total_turnover TEXT    NOT NULL DEFAULT '0.00',
+    turnover_share_pct    TEXT    NOT NULL DEFAULT '0.00',
+    percentile_120d       TEXT    NULL,
+    percentile_250d       TEXT    NULL,
+    volume_ratio_5_20     TEXT    NULL,
+    history_days          INTEGER NOT NULL DEFAULT 0,
+    crowding_stage        TEXT    NOT NULL CHECK (crowding_stage IN ('LURKING', 'MAIN_DIVERGENCE', 'OVERHEATED', 'NEW_CONCEPT')),
+    catalyst_count        INTEGER NOT NULL DEFAULT 0,
+    updated_at            TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    PRIMARY KEY (trade_date, sector_code)
+);
+CREATE INDEX IF NOT EXISTS idx_radar_crowding_date ON radar_sector_crowding(trade_date DESC, catalyst_count DESC);
+
+-- 27. V2.0 全渠道催化事件与零幻觉双向传导卡片表
+CREATE TABLE IF NOT EXISTS radar_catalyst_events (
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_date             TEXT    NOT NULL,
+    published_at           TEXT    NOT NULL,
+    tier                   TEXT    NOT NULL CHECK (tier IN ('S', 'A', 'B')),
+    source_type            TEXT    NOT NULL CHECK (source_type IN ('THS_FLASH', 'THS_TOPIC', 'THS_ANOMALY', 'SEC_8K', 'GLOBAL_RSS', 'COMMODITY')),
+    source_name            TEXT    NOT NULL,
+    external_id            TEXT    NOT NULL UNIQUE,
+    original_title         TEXT    NOT NULL,
+    zh_title               TEXT    NOT NULL,
+    original_snippet       TEXT    NOT NULL DEFAULT '',
+    source_url             TEXT    NULL,
+    plain_essence          TEXT    NOT NULL DEFAULT '',
+    benefit_chain_json     TEXT    NOT NULL DEFAULT '[]',
+    pressure_chain_json    TEXT    NOT NULL DEFAULT '[]',
+    anchored_sectors_json  TEXT    NOT NULL DEFAULT '[]',
+    crowding_stage         TEXT    NOT NULL DEFAULT 'NEW_CONCEPT',
+    candidates_json        TEXT    NOT NULL DEFAULT '[]',
+    benchmark_leaders_json TEXT    NOT NULL DEFAULT '[]',
+    risk_folded_json       TEXT    NOT NULL DEFAULT '[]',
+    risk_folded_count      INTEGER NOT NULL DEFAULT 0,
+    llm_used               INTEGER NOT NULL DEFAULT 0,
+    llm_degraded           INTEGER NOT NULL DEFAULT 0,
+    holding_related        INTEGER NOT NULL DEFAULT 0,
+    bookmarked             INTEGER NOT NULL DEFAULT 0,
+    push_status            TEXT    NOT NULL DEFAULT 'NOT_PUSHED',
+    created_at             TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_radar_events_query ON radar_catalyst_events(trade_date DESC, tier, published_at DESC);
+
+-- 28. V2.0 交互式《投研推演沙盘》历史与事后 1/3/5/10 日复盘表
+CREATE TABLE IF NOT EXISTS radar_sandbox_runs (
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_trade_date     TEXT    NOT NULL,
+    input_text             TEXT    NOT NULL,
+    only_allowed_boards    INTEGER NOT NULL DEFAULT 1,
+    fold_risk_stocks       INTEGER NOT NULL DEFAULT 1,
+    llm_used               INTEGER NOT NULL DEFAULT 0,
+    llm_degraded           INTEGER NOT NULL DEFAULT 0,
+    zh_title               TEXT    NOT NULL DEFAULT '',
+    plain_essence          TEXT    NOT NULL DEFAULT '',
+    benefit_chain_json     TEXT    NOT NULL DEFAULT '[]',
+    pressure_chain_json    TEXT    NOT NULL DEFAULT '[]',
+    anchored_sectors_json  TEXT    NOT NULL DEFAULT '[]',
+    crowding_stage         TEXT    NOT NULL DEFAULT 'NEW_CONCEPT',
+    candidates_json        TEXT    NOT NULL DEFAULT '[]',
+    benchmark_leaders_json TEXT    NOT NULL DEFAULT '[]',
+    risk_folded_json       TEXT    NOT NULL DEFAULT '[]',
+    risk_folded_count      INTEGER NOT NULL DEFAULT 0,
+    top3_codes_json        TEXT    NOT NULL DEFAULT '[]',
+    ret_1d_sector          TEXT    NULL,
+    ret_1d_top3            TEXT    NULL,
+    ret_3d_sector          TEXT    NULL,
+    ret_3d_top3            TEXT    NULL,
+    ret_5d_sector          TEXT    NULL,
+    ret_5d_top3            TEXT    NULL,
+    ret_10d_sector         TEXT    NULL,
+    ret_10d_top3           TEXT    NULL,
+    created_at             TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS idx_radar_sandbox_date ON radar_sandbox_runs(created_at DESC, id DESC);
+
+-- 29. V2.0 个股解禁/财报日历/内部人与单季业绩缓存表（支持 3 日缓存降级）
+CREATE TABLE IF NOT EXISTS radar_stock_calendars (
+    code                         TEXT    PRIMARY KEY,
+    thscode                      TEXT    NOT NULL,
+    unlock_date                  TEXT    NULL,
+    unlock_ratio_pct             TEXT    NULL,
+    next_earnings_date           TEXT    NULL,
+    earnings_trading_days_left   INTEGER NULL,
+    has_positive_preannounce_30d INTEGER NOT NULL DEFAULT 0,
+    has_buyback_60d              INTEGER NOT NULL DEFAULT 0,
+    has_reduction_30d            INTEGER NOT NULL DEFAULT 0,
+    reduction_ratio_pct          TEXT    NULL,
+    latest_q_net_profit          TEXT    NULL,
+    latest_q_yoy_pct             TEXT    NULL,
+    prev_q_yoy_pct               TEXT    NULL,
+    org_net_buy_5d               TEXT    NULL,
+    calendar_source_ok           INTEGER NOT NULL DEFAULT 0,
+    fetched_at                   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+-- 30. V2.0 外部数据源健康状态表
+CREATE TABLE IF NOT EXISTS radar_source_health (
+    source_key           TEXT    PRIMARY KEY,
+    display_name         TEXT    NOT NULL,
+    status               TEXT    NOT NULL DEFAULT 'UP' CHECK (status IN ('UP', 'DEGRADED', 'PAUSED')),
+    last_ok_at           TEXT    NULL,
+    last_error_at        TEXT    NULL,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    latency_ms           INTEGER NULL,
+    message              TEXT    NOT NULL DEFAULT '',
+    updated_at           TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+-- 31. V2.0 单票异步 Kronos 立即测算任务表
+CREATE TABLE IF NOT EXISTS radar_kronos_tasks (
+    task_id       TEXT    PRIMARY KEY,
+    code          TEXT    NOT NULL,
+    status        TEXT    NOT NULL CHECK (status IN ('PENDING', 'RUNNING', 'SUCCESS', 'FAILED')),
+    result_json   TEXT    NULL,
+    error_message TEXT    NULL,
+    created_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    finished_at   TEXT    NULL
+);
+
+-- V2.0 默认单行与预置全球 RSS 种子（幂等）
+INSERT OR IGNORE INTO radar_settings (id) VALUES (1);
+INSERT OR IGNORE INTO radar_rss_sources (name, url, category, is_preset, enabled) VALUES
+    ('CNBC 全球财经', 'https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114', 'GLOBAL_FINANCE', 1, 1),
+    ('PR Newswire 科技通稿', 'https://www.prnewswire.com/rss/technology-latest-news/technology-latest-news-list.rss', 'TECH_WIRE', 1, 1),
+    ('Business Wire 商业科技', 'https://feed.businesswire.com/rss/home/?rss=G1QFDERJXkJeEFtQWQ==', 'TECH_WIRE', 1, 1),
+    ('NVIDIA 官方博客', 'https://blogs.nvidia.com/feed/', 'TECH_GIANT', 1, 1),
+    ('OpenAI 官方新闻', 'https://openai.com/news/rss.xml', 'TECH_GIANT', 1, 1),
+    ('AMD 官方新闻室', 'https://ir.amd.com/rss/news-releases.xml', 'TECH_GIANT', 1, 1);
+
 
 -- =============================================================================
 -- PART 2: DuckDB OLAP SCHEMA (data/market.duckdb)
@@ -537,4 +786,34 @@ CREATE TABLE IF NOT EXISTS stock_fundamental_risks (
     has_regulatory_risk BOOLEAN NOT NULL DEFAULT FALSE,  -- 立案调查/违规减持
     risk_summary        VARCHAR NOT NULL DEFAULT '',
     updated_at          DATE    NOT NULL
+);
+
+-- 7. V2.0 期货主连日 K、历史仓单库存与基差表（同花顺公开接口）
+CREATE TABLE IF NOT EXISTS futures_daily_bars (
+    thscode           VARCHAR NOT NULL,
+    variety_code      VARCHAR NOT NULL,
+    variety_name      VARCHAR NOT NULL,
+    trade_date        DATE    NOT NULL,
+    open              DOUBLE,
+    high              DOUBLE,
+    low               DOUBLE,
+    close             DOUBLE,
+    volume            DOUBLE,
+    open_interest     DOUBLE,
+    warehouse_receipt DOUBLE,
+    basis             DOUBLE,
+    PRIMARY KEY (thscode, trade_date)
+);
+
+-- 8. V2.0 行业/概念板块历史成交额与全市场占比表（支撑 120/250 日拥挤度分位计算）
+CREATE TABLE IF NOT EXISTS sector_turnover_history (
+    sector_code           VARCHAR NOT NULL,
+    sector_name           VARCHAR NOT NULL,
+    trade_date            DATE    NOT NULL,
+    close                 DOUBLE,
+    change_1d_pct         DOUBLE,
+    turnover              DOUBLE  NOT NULL DEFAULT 0,
+    market_total_turnover DOUBLE  NOT NULL DEFAULT 0,
+    turnover_share_pct    DOUBLE  NOT NULL DEFAULT 0,
+    PRIMARY KEY (sector_code, trade_date)
 );

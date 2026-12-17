@@ -112,6 +112,51 @@ coreInvariants:
     revision: "DO-2026-0007 / DO-2026-0008"
     evalModeRequired: "kronos_runner MUST call tokenizer.eval() and model.eval() immediately after from_pretrained() so MPS scaled_dot_product_attention never receives non-zero dropout_p."
     deviceSwitchCacheReset: "Before every device attempt (mps -> mps half-paths -> cpu), reset RotaryPositionalEmbedding plain attributes (seq_len_cached/cos_cached/sin_cached) across model & tokenizer modules so CPU fallback never mixes mps:0 and cpu tensors."
+
+  v2GlobalMacroAndCurrency:
+    revision: "DO-2026-0009 / PRD_V2.0"
+    cnhDirectionRule: "CNH=X quote is USD per 1 CNH: negative changePct (value falling) = RMB APPRECIATION (+1 tailwind when <= -0.30%); positive changePct (value rising) = RMB DEPRECIATION (-1 headwind when >= +0.30%)."
+    tnxRule: "10Y US Treasury yield ^TNX: changeBp <= -5bp => +1; changeBp >= +8bp => -1; else 0."
+    chinaAssetRule: "Average of ^HXC and ^HSTECH (or available one): >= +1.5% => +1; <= -1.5% => -1; else 0."
+    soxRule: "^SOX: >= +1.5% => +1; <= -1.5% => -1; else 0."
+    regimeThresholds: "score >= +2 => TAILWIND; score <= -2 => HEADWIND; else NEUTRAL. Missing factors excluded from sum with note."
+    decouplingRule: "MUST NEVER mutate V1.0 market_temperature_snapshots GREEN/YELLOW/RED verdict."
+
+  v2CommodityResonance:
+    priceAnomalyAny: ["change1dPct >= 2.5", "change5dPct >= 5.0", "is60dHigh == true"]
+    destockOrPremiumAny: ["receipt5dChangePct <= -5.0", "basisValue > 0 and basisStrengthened"]
+    levels:
+      STRONG_RESONANCE: "priceAnomaly AND destockOrPremium"
+      PRICE_WATCH: "priceAnomaly AND NOT destockOrPremium"
+      DESTOCK_LURK: "NOT priceAnomaly AND destockOrPremium"
+      DROP_WARN: "change1dPct <= -2.5 AND holdingRelated"
+      NORMAL: "otherwise"
+
+  v2SectorCrowding:
+    shareFormula: "round(sectorTurnover / marketTotalTurnover * 100, 2)"
+    minHistoryDays: 30
+    stages:
+      NEW_CONCEPT: "historyDays < 30"
+      OVERHEATED: "percentile >= overheatPct (default 85) OR (percentile >= 75 AND upperShadowPullbackPct >= 2.0)"
+      LURKING: "percentile < 50 AND volumeRatio5To20 >= 1.15"
+      MAIN_DIVERGENCE: "otherwise"
+
+  v2SixDimensionScoringAndZeroHallucination:
+    zeroHallucinationRule: "LLM outputs ONLY affected industry/concept names + benefit/pressure prose; ANY stock codes emitted by LLM MUST be discarded; final stocks MUST come 100% from local THS sector_constituents + dim_stocks."
+    highPosRule: "R10 > highPos10dPct (20) OR R20 > highPos20dPct (35) OR limitUp5d >= 2 => HIGH_SPECULATION (red badge, auto-folded)"
+    lowLurkRule: "NOT highPos AND R10 <= 8 AND ma20DevPct <= 6 => LOW_LURK (green badge)"
+    quarterlyAccelRule: "latestQNetProfit > 0 AND latestQYoyPct >= 20 AND (latestQYoyPct - prevQYoyPct) >= 10 => QUARTERLY_ACCEL; prev2Q < 0 AND latestQ > 0 => TURNAROUND"
+    insiderAndUnlockRule: "buyback/exec-buy in 60d => INSIDER_BUY (green); unlock in 30d with ratio >= 5.0% => UNLOCK_WARN (red, auto-folded); reduction >= 1.0% in 30d => REDUCTION_WARN (red, auto-folded)"
+    earningsBlindboxRule: "0 <= tradingDaysToEarnings <= 5 AND NOT hasPositivePreannounce30d => EARNINGS_BLINDBOX (orange)"
+    unallowedBoardBenchmark: "Keep top 1-2 ChiNext/STAR leaders labeled '行业风向标·未开权限', followed by allowed-board core stocks; support toggle to hide unallowed completely."
+    scoreWeights: "RS(35) + LiquidityCapacity(25) + PositionSafety(20: LOW=20/MILD=12/HIGH=0) + OrgAndEarningsResonance(20: orgNetBuy5d>0 +8, accel/turnaround +7, buyback +5) - RiskPenalty(25 for unlock/reduction/blindbox)"
+
+  v2UiUxProMaxVisualGate:
+    mandatorySkill: "/Users/lixingyu/.agents/skills/ui-ux-pro-max"
+    zeroBareNativeControls: "Zero unstyled native <input>/<select>/<button>/<textarea>/<table> in business views; full Naive UI + Tailwind CSS Bento 3-tier surfaces."
+    zeroEmojiUiIcons: "Zero Emoji characters used as UI icons in web app; use @lucide/vue SVG icons exclusively (DingTalk Markdown messages exempt)."
+    tabularNumsRequired: "100% of price, pct, amount, share, PnL, percentile and time columns use font-variant-numeric: tabular-nums."
+    aSharePaletteAndThemes: "Strict A-share Red-Up / Green-Down overriding US green-up defaults; Light + OLED Dark dual themes with >= 4.5:1 contrast and synchronized ECharts themes; 1440x900 & 375x812 zero horizontal overflow."
     stickyActivation: true
 
   timeStopLoss:
@@ -249,3 +294,59 @@ acceptanceCriteria:
     given: 本机缓存已有 NeoQuasar/Kronos-Tokenizer-base 与 Kronos-small 权重
     when: 触发含自选股（如 600519）的盘后选股或模拟 MPS 失败降级 CPU 推理
     then: tokenizer/model 处于 eval() 态无 MPS dropout 报错，真机 M4 MPS 产出 8 日有限正值 P20/P50/P80 通道（kronosDevice="mps"、kronosStatus="OK"）；MPS 异常降级 CPU 前清理 RoPE 设备缓存无跨设备张量冲突
+
+  - id: AC-18
+    prdRef: PRD_V2.0 C.3.1-1
+    title: 外围汇率 CNH 方向防错与顺逆风综合判定算例
+    given: 算例 A（CNH=X 7.25->7.19 跌 -0.83%、^TNX -6bp、金龙 +2.4%、^SOX +1.9%）与算例 B（CNH=X 7.20->7.28 涨 +1.11%、^TNX +12bp、金龙 -2.8%、^SOX -0.5%）
+    when: 执行全球隔夜风向评分计算
+    then: 算例 A 总分 +4 判 TAILWIND（外围顺风）且标注「人民币升值」；算例 B 总分 -3 判 HEADWIND（外围逆风）且标注「人民币贬值」；均不改动 V1.0 大盘温度计结果
+
+  - id: AC-19
+    prdRef: PRD_V2.0 C.3.1-2 & C.3.1-3
+    title: 商品涨价去库强共振与持仓暗雷反向体检算例
+    given: 沪铝主连当日 +2.8% 且 5 日仓单 200,000->186,000（-7.0%），用户持有 600219 南山铝业；某持仓股距三季报 4 交易日无预增且 18 天后解禁 8.2%；另模拟解禁日历源不可用且无缓存
+    when: 运行商品雷达与个股反向体检接口
+    then: 沪铝判 STRONG_RESONANCE 且标「持仓相关」，600219 持仓卡与详情展示铝业共振；该股同时挂红色解禁预警与橙色财报盲盒徽章；日历不可用无缓存时显示灰色「解禁日历暂缺」绝不误报无风险
+
+  - id: AC-20
+    prdRef: PRD_V2.0 C.3.2-1 & C.3.2-2
+    title: 风口拥挤度分位算例与零幻觉两段式拦截
+    given: 板块1 成交 1260/14000 亿（9.00%，120日分位 90.0%）；板块2 占比 1.80%（分位 35.0%、5/20日量比 1.25）；模拟大模型返回编造代码 609999 与虚拟板块「太空无限算力概念」
+    when: 计算拥挤度与执行两段式传导锚定
+    then: 板块1 判 OVERHEATED，板块2 判 LURKING；609999 与虚拟板块被 100% 丢弃，输出候选股 100% 来自本地真实 sector_constituents
+
+  - id: AC-21
+    prdRef: PRD_V2.0 C.3.2-3 & C.3.2-4
+    title: 双向拆解、6维度打分折叠、风向标保留与双按钮一键联动 Kronos
+    given: 氧化铝涨价催化；同板块主板股 A(R10=+24.5%)、B(20天解禁7.5%)、C(R10=+4.2%, RS=1.08, 单季净利同比+38%较上季+15%加速+23pct, 60日回购)，另有未开权限创业板龙头 D
+    when: 渲染传导卡并分别点击「+ 加入自选池」与「加入自选并立即测算 Kronos」
+    then: A/B 自动折叠进风险区，C 置顶第1挂三绿标，D 标灰「行业风向标·未开权限」保留展示；点加入自选写入 V1.0 watchlist（重复不重插），点立即测算异步触发 M4 MPS Kronos 返回 8 日通道、买区、止损与盈亏比
+
+  - id: AC-22
+    prdRef: PRD_V2.0 C.3.3-1
+    title: 交互式《投研推演沙盘》实时推演与 1/3/5/10 日事后复盘回填
+    given: 在沙盘输入 10–3000 字英文 SEC 8-K 算力公告（及 15 秒并发防重保护）
+    when: 点击开始实时推演并在后续交易日运行复盘回填
+    then: 25 秒内返回中文直译、双向拆解、真实锚定板块与核心股并写入 radar_sandbox_runs；满 1/3/5/10 交易日后自动回填板块与 Top3 真实涨跌幅，未满显示「待满 N 日」
+
+  - id: AC-23
+    prdRef: PRD_V2.0 C.3.3-2
+    title: 盘中克制推送每日上限与持仓预警豁免去重
+    given: 配置 S 级每日上限 3 条；盘中先后触发 5 条 S 级全市场催化与 1 条持仓解禁暗雷（及同票同类二次商品异动）
+    when: 执行盘中雷达推送调度
+    then: 钉钉送达 1 条持仓预警 + 前 3 条 S 级（写入 alert_logs queue_type='RADAR'）；第 4/5 条 S 级记为已达上限不推送；同票同类商品异动当日不重推第 2 次
+
+  - id: AC-24
+    prdRef: PRD_V2.0 C.3.3-3 & C.3.3-4
+    title: 国外源与大模型全断降级、同花顺公开接口合规审计与 V1.0 零回归
+    given: 同时模拟断开 Yahoo/SEC/RSS/LLM；检查 SEC 无邮箱静默暂停与有邮箱 ≤5 req/s + User-Agent
+    when: 运行 V2.0 全天任务与 V1.0 全量回归
+    then: V2.0 降级为国内公开源+本地映射字典并标明降级提示，0 次调用同花顺端内专用接口；V1.0 全部 AC-01~AC-17 算例 100% 照常无损通过，常驻 RSS ≤ 300 MB 且主进程 0 导入 torch
+
+  - id: AC-25
+    prdRef: PRD_V2.0 C.3.3-5 (第 5 章 UI/UX Pro Max)
+    title: 全站 6 大菜单 ui-ux-pro-max 现代金融作战台视觉硬门禁
+    given: 在 Chromium 桌面 1440x900 与手机 375x812、浅色与深色双主题下访问全部 6 大菜单 + 单股详情 + 5 秒记账弹窗
+    when: 执行自动化 DOM 审计、样式检查与实景截图验收
+    then: 业务区 0 未封装原生裸 <input>/<select>/<button>/<table>、0 Emoji 界面图标（全用 @lucide/vue SVG）、金融数字列 100% tabular-nums、严格 A 股红涨绿跌、ECharts 随浅深主题同步切换、双视口 0 横向溢出/0 控制台报错/0 裸英文枚举

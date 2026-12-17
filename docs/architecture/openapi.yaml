@@ -1,18 +1,20 @@
 openapi: 3.1.0
 info:
-  title: 个人 A 股智能盯盘与波段决策平台 (my_stock) REST API
-  version: 1.0.3
+  title: 观澜个人 A 股智能盯盘与产业风口雷达平台 (my_stock) REST API
+  version: 2.0.0
   description: |
-    唯一事实来源（SSOT）。严格对齐 PRD V1.2 五大一级菜单：
-    1. 今日作战台（Dashboard）
-    2. 选股与自选池（Screener / Watchlist / Stock Detail）
-    3. 盯盘警报与钉钉推送（Sentinel / Alerts）
-    4. 双账本与历史回测（Portfolio / Paper Trading / Backtest）
-    5. 系统配置中心（Settings / Health / Backup）
-    所有 JSON 字段统一 camelCase。精度与校验契约（v1.0.3 / DO-2026-0008）：
+    唯一事实来源（SSOT）。严格对齐 PRD V1.2 与 PRD_V2.0（V2.1 终审拍板版）六大一级菜单：
+    1. 今日作战台（Dashboard + 全球隔夜风向条）
+    2. 产业风口雷达（V2.0：全球风向与商品涨价链 / 拥挤度与催化事件流 / 交互式投研推演沙盘）
+    3. 选股与自选池（Screener / Watchlist / Stock Detail + 行业风向与暗雷体检）
+    4. 盯盘警报与钉钉推送（Sentinel / Alerts + 产业雷达克制推送队列）
+    5. 双账本与历史回测（Portfolio / Paper Trading / Backtest）
+    6. 系统配置中心（Settings / Health / Backup + V2.0 国外免 Key 数据源/RSS/6 维度阈值）
+    所有 JSON 字段统一 camelCase。精度与校验契约（延续 v1.0.3 / DO-2026-0008）：
     - 股票价格类字段（实盘成交价 price、止损价 stopLossPrice、止盈价 targetProfitPrice、自选自定义价位 customBuyLow/customBuyHigh/customStopLoss/customTargetPrice 及持仓含税成本均价 avgCostInclFee）支持 1~4 位小数（0.0001 元精度，格式 ^[0-9]{1,14}(?:\.[0-9]{1,4})?$，返回保留 2~4 位有效小数，绝不截断第 4 位小数）；
     - 金额/税费/盈亏/本金类字段（totalCapital、totalFeeOverride、grossAmount、commission、transferFee、stampDuty、totalFee、realizedNetPnl）维持人民币「分」级 2 位小数精度（0.01 元，兼容既有 AC-01~AC-15 全部算例）；
     - 外部密钥字段仅支持只写更新与前4后4脱敏预览（严禁明文回显）。
+    - V2.0 严格遵守解耦红线：不改动任何 V1.0 既有路径与响应结构，全部 V2.0 能力以新增 /radar/* 路径与非破坏性可选字段扩展。
 servers:
   - url: /api/v1
     description: 同源内网托管路径（WireGuard / 局域网，默认端口 8686）
@@ -34,6 +36,8 @@ tags:
     description: 双模式历史策略回测器与明细导出
   - name: Settings
     description: 系统配置中心、连通性测试与默认值恢复
+  - name: Radar
+    description: V2.0 全球视野、内外盘商品涨价与去库雷达、风口拥挤度、零幻觉催化事件流、交互式推演沙盘与个股反向体检
 
 paths:
   /health:
@@ -428,6 +432,10 @@ paths:
           in: query
           description: 逗号分隔多选：DELIVERED,SUPPRESSED,MUTED,FAILED,SKIPPED_NO_WEBHOOK
           schema: { type: string }
+        - name: queueTypes
+          in: query
+          description: 逗号分隔多选：PORTFOLIO,WATCHLIST,MARKET,BRIEF,SYSTEM,RADAR
+          schema: { type: string }
         - name: page
           in: query
           schema: { type: integer, minimum: 1, default: 1 }
@@ -464,6 +472,9 @@ paths:
           in: query
           schema: { type: string }
         - name: pushStatuses
+          in: query
+          schema: { type: string }
+        - name: queueTypes
           in: query
           schema: { type: string }
       responses:
@@ -990,6 +1001,546 @@ paths:
               schema:
                 $ref: '#/components/schemas/SystemJobsApiResponse'
 
+  # --- V2.0 产业风口雷达（Global Macro / Commodities / Crowding / Events / Sandbox / Checkup / Settings）---
+  /radar/overview:
+    get:
+      tags: [Radar]
+      summary: 获取产业风口雷达总览（全球隔夜风向 + 美股9大科技标杆 + Top拥挤度风口 + 数据源健康 + 最近批处理）
+      operationId: getRadarOverview
+      responses:
+        '200':
+          description: 雷达总览
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarOverviewApiResponse'
+
+  /radar/runs/trigger:
+    post:
+      tags: [Radar]
+      summary: 手动触发一次 V2.0 全球视野与产业风口雷达批处理
+      operationId: triggerRadarRun
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RadarRunTriggerRequest'
+      responses:
+        '202':
+          description: 已受理异步执行
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarRunApiResponse'
+
+  /radar/runs/latest:
+    get:
+      tags: [Radar]
+      summary: 查询最近一次 V2.0 雷达批处理运行状态与降噪/事件统计
+      operationId: getLatestRadarRun
+      responses:
+        '200':
+          description: 最近运行记录（冷启动为空返回 null）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarRunNullableApiResponse'
+
+  /radar/commodities:
+    get:
+      tags: [Radar]
+      summary: 分页查询内外盘大宗商品涨价与期货仓单去库雷达列表
+      operationId: listRadarCommodities
+      parameters:
+        - name: keyword
+          in: query
+          schema: { type: string }
+        - name: resonanceLevels
+          in: query
+          description: 逗号分隔多选：STRONG_RESONANCE,PRICE_WATCH,DESTOCK_LURK,NORMAL,DROP_WARN
+          schema: { type: string }
+        - name: marketSources
+          in: query
+          description: 逗号分隔多选：YAHOO_GLOBAL,THS_FUTURES,AKSHARE_SPOT
+          schema: { type: string }
+        - name: holdingOnly
+          in: query
+          schema: { type: boolean, default: false }
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: pageSize
+          in: query
+          schema: { type: integer, enum: [50, 200], default: 50 }
+      responses:
+        '200':
+          description: 商品信号分页
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarCommodityPageApiResponse'
+
+  /radar/commodities/export:
+    get:
+      tags: [Radar]
+      summary: 导出当前筛选条件的商品涨价与去库雷达表为 Excel (.xlsx)
+      operationId: exportRadarCommodities
+      parameters:
+        - name: keyword
+          in: query
+          schema: { type: string }
+        - name: resonanceLevels
+          in: query
+          schema: { type: string }
+        - name: marketSources
+          in: query
+          schema: { type: string }
+        - name: holdingOnly
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Excel 文件流
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema: { type: string, format: binary }
+
+  /radar/sectors/crowding:
+    get:
+      tags: [Radar]
+      summary: 查询当日热门产业风口拥挤度周期榜单（支持 120 / 250 日分位窗口）
+      operationId: listRadarSectorCrowding
+      parameters:
+        - name: tradeDate
+          in: query
+          schema: { type: string, format: date }
+        - name: windowDays
+          in: query
+          schema: { type: integer, enum: [120, 250], default: 120 }
+      responses:
+        '200':
+          description: 风口拥挤度榜单
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarSectorCrowdingListApiResponse'
+
+  /radar/events:
+    get:
+      tags: [Radar]
+      summary: 分页查询全渠道催化事件流（支持日期/等级/渠道/拥挤度/板块/持仓筛选）
+      operationId: listRadarEvents
+      parameters:
+        - name: startDate
+          in: query
+          schema: { type: string, format: date }
+        - name: endDate
+          in: query
+          schema: { type: string, format: date }
+        - name: keyword
+          in: query
+          schema: { type: string }
+        - name: tiers
+          in: query
+          description: 逗号分隔多选：S,A,B
+          schema: { type: string }
+        - name: sourceTypes
+          in: query
+          description: 逗号分隔多选：THS_FLASH,THS_TOPIC,THS_ANOMALY,SEC_8K,GLOBAL_RSS,COMMODITY
+          schema: { type: string }
+        - name: crowdingStages
+          in: query
+          description: 逗号分隔多选：LURKING,MAIN_DIVERGENCE,OVERHEATED,NEW_CONCEPT
+          schema: { type: string }
+        - name: sectorName
+          in: query
+          schema: { type: string }
+        - name: holdingOnly
+          in: query
+          schema: { type: boolean, default: false }
+        - name: bookmarkedOnly
+          in: query
+          schema: { type: boolean, default: false }
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: pageSize
+          in: query
+          schema: { type: integer, enum: [50, 200], default: 50 }
+      responses:
+        '200':
+          description: 催化事件分页
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarEventPageApiResponse'
+
+  /radar/events/export:
+    get:
+      tags: [Radar]
+      summary: 导出当前筛选条件的催化事件流为 Excel (.xlsx)
+      operationId: exportRadarEvents
+      parameters:
+        - name: startDate
+          in: query
+          schema: { type: string, format: date }
+        - name: endDate
+          in: query
+          schema: { type: string, format: date }
+        - name: keyword
+          in: query
+          schema: { type: string }
+        - name: tiers
+          in: query
+          schema: { type: string }
+        - name: sourceTypes
+          in: query
+          schema: { type: string }
+        - name: crowdingStages
+          in: query
+          schema: { type: string }
+        - name: sectorName
+          in: query
+          schema: { type: string }
+        - name: holdingOnly
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Excel 文件流
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema: { type: string, format: binary }
+
+  /radar/events/{eventId}:
+    get:
+      tags: [Radar]
+      summary: 获取单条催化事件的零幻觉双向产业链传导卡片（含风向标龙头、6维度核心股与折叠风险股）
+      operationId: getRadarEventDetail
+      parameters:
+        - name: eventId
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+        - name: hideUnallowedBoards
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: 事件传导卡片详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarEventDetailApiResponse'
+
+  /radar/events/{eventId}/bookmark:
+    put:
+      tags: [Radar]
+      summary: 收藏或取消收藏催化事件
+      operationId: toggleRadarEventBookmark
+      parameters:
+        - name: eventId
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [bookmarked]
+              properties:
+                bookmarked: { type: boolean }
+      responses:
+        '200':
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarEventDetailApiResponse'
+
+  /radar/sandbox/analyze:
+    post:
+      tags: [Radar]
+      summary: 交互式《投研推演沙盘》实时两段式推演（含15秒并发防刷保护与本地降级）
+      operationId: analyzeRadarSandbox
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RadarSandboxAnalyzeRequest'
+      responses:
+        '200':
+          description: 实时推演传导卡与归档记录
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarSandboxDetailApiResponse'
+
+  /radar/sandbox/history:
+    get:
+      tags: [Radar]
+      summary: 分页查询历史沙盘推演记录及 1/3/5/10 交易日事后真实涨跌复盘
+      operationId: listRadarSandboxHistory
+      parameters:
+        - name: startDate
+          in: query
+          schema: { type: string, format: date }
+        - name: endDate
+          in: query
+          schema: { type: string, format: date }
+        - name: keyword
+          in: query
+          schema: { type: string }
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, default: 1 }
+        - name: pageSize
+          in: query
+          schema: { type: integer, enum: [50, 200], default: 50 }
+      responses:
+        '200':
+          description: 沙盘历史分页
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarSandboxPageApiResponse'
+
+  /radar/sandbox/history/export:
+    get:
+      tags: [Radar]
+      summary: 导出沙盘历史复盘台账为 Excel (.xlsx)
+      operationId: exportRadarSandboxHistory
+      parameters:
+        - name: startDate
+          in: query
+          schema: { type: string, format: date }
+        - name: endDate
+          in: query
+          schema: { type: string, format: date }
+        - name: keyword
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: Excel 文件流
+          content:
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema: { type: string, format: binary }
+
+  /radar/sandbox/history/{runId}:
+    get:
+      tags: [Radar]
+      summary: 查看单条沙盘推演历史完整快照
+      operationId: getRadarSandboxDetail
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: 沙盘快照详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarSandboxDetailApiResponse'
+    delete:
+      tags: [Radar]
+      summary: 删除单条历史沙盘推演记录
+      operationId: deleteRadarSandboxRun
+      parameters:
+        - name: runId
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmptyOkResponse'
+
+  /radar/watchlist/quick-add:
+    post:
+      tags: [Radar]
+      summary: 雷达双按钮一键联动 V1.0 自选池（支持仅加自选或加自选并立即异步单票跑 M4 MPS Kronos）
+      operationId: quickAddWatchlistFromRadar
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RadarQuickAddWatchlistRequest'
+      responses:
+        '200':
+          description: 联动结果与可选异步 Kronos 任务 ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarQuickAddWatchlistApiResponse'
+
+  /radar/kronos-tasks/{taskId}:
+    get:
+      tags: [Radar]
+      summary: 轮询雷达单票异步 Kronos M4 MPS 测算结果（返回8日通道、低吸区间、止损价与盈亏比）
+      operationId: getRadarKronosTask
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 单票 Kronos 测算任务状态与结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarKronosTaskApiResponse'
+
+  /radar/stocks/{code}/checkup:
+    get:
+      tags: [Radar]
+      summary: 获取单只股票的 V2.0 行业风向与暗雷反向体检（上游商品、拥挤度、30天解禁、财报盲盒、回购增持、业绩加速与机构龙虎榜）
+      operationId: getStockRadarCheckup
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[0-9]{6}$' }
+      responses:
+        '200':
+          description: 个股反向风向与暗雷体检结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarStockCheckupApiResponse'
+
+  /radar/settings:
+    get:
+      tags: [Radar]
+      summary: 获取 V2.0 全球视野与产业风口雷达配置、预置/自定义 RSS 源列表与数据源健康灯
+      operationId: getRadarSettings
+      responses:
+        '200':
+          description: V2.0 雷达配置全量
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarSettingsApiResponse'
+    put:
+      tags: [Radar]
+      summary: 更新 V2.0 全球视野与产业风口雷达配置（遵循 PRD_V2.0 A.3 表单校验规则）
+      operationId: updateRadarSettings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RadarSettingsUpdateRequest'
+      responses:
+        '200':
+          description: 更新后的雷达配置
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarSettingsApiResponse'
+
+  /radar/settings/reset-defaults:
+    post:
+      tags: [Radar]
+      summary: 一键恢复 V2.0 风口与 6 维度阈值为系统推荐默认值
+      operationId: resetRadarSettings
+      responses:
+        '200':
+          description: 恢复后的雷达配置
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarSettingsApiResponse'
+
+  /radar/settings/test-source:
+    post:
+      tags: [Radar]
+      summary: 立即体检单个 V2.0 外部数据源连通性（Yahoo / SEC EDGAR / RSS / 同花顺公开期货 / AKShare）
+      operationId: testRadarSource
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RadarSourceTestRequest'
+      responses:
+        '200':
+          description: 连通体检结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarSourceTestApiResponse'
+
+  /radar/rss:
+    post:
+      tags: [Radar]
+      summary: 新增自定义全球财经/科技官网 RSS 源
+      operationId: createRadarRssSource
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RadarRssCreateRequest'
+      responses:
+        '201':
+          description: 创建成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarRssItemApiResponse'
+
+  /radar/rss/{rssId}:
+    put:
+      tags: [Radar]
+      summary: 更新单条 RSS 源名称、地址或启用开关
+      operationId: updateRadarRssSource
+      parameters:
+        - name: rssId
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RadarRssUpdateRequest'
+      responses:
+        '200':
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RadarRssItemApiResponse'
+    delete:
+      tags: [Radar]
+      summary: 删除自定义 RSS 源
+      operationId: deleteRadarRssSource
+      parameters:
+        - name: rssId
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmptyOkResponse'
+
 components:
   schemas:
     # --- 通用信封与枚举 ---
@@ -1182,6 +1733,10 @@ components:
         trailingEnabled: { type: boolean }
         holdingTradingDays: { type: integer }
         nearStopLossWarning: { type: boolean }
+        radarBadges:
+          type: array
+          items: { $ref: '#/components/schemas/RadarBadgeDto' }
+        upstreamCommodityHint: { type: string, nullable: true }
 
     PortfolioPositionApiResponse:
       type: object
@@ -1257,6 +1812,11 @@ components:
           type: string
           nullable: true
           enum: [MARKET_RED, NO_QUALIFIED_STOCK, NOT_RUN_YET, null]
+        globalMacro:
+          description: V2.0 今日作战台单行全球隔夜风向条（附加只读层，绝不改动 V1.0 温度计判定）
+          anyOf:
+            - $ref: '#/components/schemas/RadarMacroSummaryDto'
+            - type: 'null'
 
     DashboardApiResponse:
       type: object
@@ -1577,7 +2137,7 @@ components:
         tradeDate: { type: string, format: date }
         triggeredAt: { type: string }
         level: { $ref: '#/components/schemas/AlertLevel' }
-        queueType: { type: string, enum: [PORTFOLIO, WATCHLIST, MARKET, BRIEF, SYSTEM] }
+        queueType: { type: string, enum: [PORTFOLIO, WATCHLIST, MARKET, BRIEF, SYSTEM, RADAR] }
         code: { type: string, nullable: true }
         name: { type: string, nullable: true }
         signalType: { type: string }
@@ -2210,3 +2770,695 @@ components:
             jobs:
               type: array
               items: { $ref: '#/components/schemas/SystemJobLogDto' }
+
+    # --- V2.0 产业风口雷达 Schemas ---
+    RadarBadgeDto:
+      type: object
+      required: [key, label, tone]
+      properties:
+        key: { type: string }
+        label: { type: string }
+        tone: { type: string, enum: [POSITIVE, WARNING, DANGER, INFO, NEUTRAL] }
+        detail: { type: string, nullable: true }
+
+    RadarUsTechBenchmarkDto:
+      type: object
+      required: [symbol, name, changePct, highlight, mappedSectors]
+      properties:
+        symbol: { type: string }
+        name: { type: string }
+        latestPrice: { type: string, nullable: true }
+        changePct: { type: string, nullable: true }
+        highlight: { type: boolean }
+        mappedSectors:
+          type: array
+          items: { type: string }
+        updatedAt: { type: string, nullable: true }
+
+    RadarMacroSummaryDto:
+      type: object
+      required: [tradeDate, capturedAt, regime, regimeLabel, totalScore, cnhDirection, cnhDirectionLabel, usMarketClosed, plainSummary, usTechBenchmarks, sourceNotes]
+      properties:
+        tradeDate: { type: string }
+        capturedAt: { type: string }
+        regime: { type: string, enum: [TAILWIND, NEUTRAL, HEADWIND] }
+        regimeLabel: { type: string }
+        totalScore: { type: integer }
+        cnhRate: { type: string, nullable: true }
+        cnhChangePct: { type: string, nullable: true }
+        cnhDirection: { type: string, enum: [APPRECIATION, DEPRECIATION, FLAT, UNKNOWN] }
+        cnhDirectionLabel: { type: string }
+        tnxYield: { type: string, nullable: true }
+        tnxChangeBp: { type: string, nullable: true }
+        dxyValue: { type: string, nullable: true }
+        dxyChangePct: { type: string, nullable: true }
+        hxcChangePct: { type: string, nullable: true }
+        hstechChangePct: { type: string, nullable: true }
+        soxChangePct: { type: string, nullable: true }
+        usMarketClosed: { type: boolean }
+        plainSummary: { type: string }
+        usTechBenchmarks:
+          type: array
+          items: { $ref: '#/components/schemas/RadarUsTechBenchmarkDto' }
+        sourceNotes:
+          type: array
+          items: { type: string }
+
+    RadarSourceHealthDto:
+      type: object
+      required: [sourceKey, displayName, status, consecutiveFailures, message]
+      properties:
+        sourceKey: { type: string }
+        displayName: { type: string }
+        status: { type: string, enum: [UP, DEGRADED, PAUSED] }
+        lastOkAt: { type: string, nullable: true }
+        lastErrorAt: { type: string, nullable: true }
+        consecutiveFailures: { type: integer }
+        latencyMs: { type: integer, nullable: true }
+        message: { type: string }
+
+    RadarRunDto:
+      type: object
+      required: [id, mode, status, rawItemsCount, filteredItemsCount, noiseReductionPct, llmCallsCount, eventsCreatedCount, alertsSentCount, startedAt]
+      properties:
+        id: { type: integer }
+        mode: { type: string, enum: [PREMARKET, POSTMARKET, INTRADAY, FULL] }
+        status: { type: string, enum: [RUNNING, SUCCESS, PARTIAL, FAILED] }
+        rawItemsCount: { type: integer }
+        filteredItemsCount: { type: integer }
+        noiseReductionPct: { type: string }
+        llmCallsCount: { type: integer }
+        eventsCreatedCount: { type: integer }
+        alertsSentCount: { type: integer }
+        errorMessage: { type: string, nullable: true }
+        startedAt: { type: string }
+        finishedAt: { type: string, nullable: true }
+
+    RadarRunTriggerRequest:
+      type: object
+      properties:
+        mode: { type: string, enum: [PREMARKET, POSTMARKET, INTRADAY, FULL], default: FULL }
+        useExternal: { type: boolean, default: true }
+
+    RadarRunApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/RadarRunDto' }
+
+    RadarRunNullableApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data:
+          anyOf:
+            - $ref: '#/components/schemas/RadarRunDto'
+            - type: 'null'
+
+    RadarSectorCrowdingDto:
+      type: object
+      required: [tradeDate, sectorCode, sectorName, turnover, marketTotalTurnover, turnoverSharePct, historyDays, crowdingStage, crowdingLabel, catalystCount]
+      properties:
+        tradeDate: { type: string }
+        sectorCode: { type: string }
+        sectorName: { type: string }
+        change1dPct: { type: string, nullable: true }
+        turnover: { type: string }
+        marketTotalTurnover: { type: string }
+        turnoverSharePct: { type: string }
+        percentile120d: { type: string, nullable: true }
+        percentile250d: { type: string, nullable: true }
+        activePercentile: { type: string, nullable: true }
+        volumeRatio5To20: { type: string, nullable: true }
+        historyDays: { type: integer }
+        crowdingStage: { type: string, enum: [LURKING, MAIN_DIVERGENCE, OVERHEATED, NEW_CONCEPT] }
+        crowdingLabel: { type: string }
+        catalystCount: { type: integer }
+
+    RadarSectorCrowdingListApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data:
+          type: object
+          required: [windowDays, items]
+          properties:
+            windowDays: { type: integer }
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/RadarSectorCrowdingDto' }
+
+    RadarCommoditySignalDto:
+      type: object
+      required: [id, tradeDate, symbol, name, marketSource, marketSourceLabel, is60dHigh, basisStatus, basisLabel, resonanceLevel, resonanceLabel, benefitSectors, pressureSectors, holdingRelated, dataDelayed, updatedAt]
+      properties:
+        id: { type: integer }
+        tradeDate: { type: string }
+        symbol: { type: string }
+        name: { type: string }
+        marketSource: { type: string, enum: [YAHOO_GLOBAL, THS_FUTURES, AKSHARE_SPOT] }
+        marketSourceLabel: { type: string }
+        latestPrice: { type: string, nullable: true }
+        unit: { type: string }
+        change1dPct: { type: string, nullable: true }
+        change5dPct: { type: string, nullable: true }
+        is60dHigh: { type: boolean }
+        receipt5dChangePct: { type: string, nullable: true }
+        basisValue: { type: string, nullable: true }
+        basisStatus: { type: string, enum: [PREMIUM, DISCOUNT, FLAT, UNKNOWN] }
+        basisLabel: { type: string }
+        resonanceLevel: { type: string, enum: [STRONG_RESONANCE, PRICE_WATCH, DESTOCK_LURK, NORMAL, DROP_WARN] }
+        resonanceLabel: { type: string }
+        benefitSectors:
+          type: array
+          items: { type: string }
+        pressureSectors:
+          type: array
+          items: { type: string }
+        holdingRelated: { type: boolean }
+        dataDelayed: { type: boolean }
+        updatedAt: { type: string }
+
+    RadarCommodityPageApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data:
+          type: object
+          required: [items, total, page, pageSize]
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/RadarCommoditySignalDto' }
+            total: { type: integer }
+            page: { type: integer }
+            pageSize: { type: integer }
+
+    RadarOverviewApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data:
+          type: object
+          required: [macro, topCrowdingSectors, strongCommodities, sourceHealth, latestRun]
+          properties:
+            macro:
+              anyOf:
+                - $ref: '#/components/schemas/RadarMacroSummaryDto'
+                - type: 'null'
+            topCrowdingSectors:
+              type: array
+              items: { $ref: '#/components/schemas/RadarSectorCrowdingDto' }
+            strongCommodities:
+              type: array
+              items: { $ref: '#/components/schemas/RadarCommoditySignalDto' }
+            sourceHealth:
+              type: array
+              items: { $ref: '#/components/schemas/RadarSourceHealthDto' }
+            latestRun:
+              anyOf:
+                - $ref: '#/components/schemas/RadarRunDto'
+                - type: 'null'
+
+    RadarChainItemDto:
+      type: object
+      required: [segment, logic, sectors]
+      properties:
+        segment: { type: string }
+        logic: { type: string }
+        sectors:
+          type: array
+          items: { type: string }
+
+    RadarStockCardDto:
+      type: object
+      required: [rank, code, thscode, name, board, boardAllowed, isBenchmarkLeader, sectorName, score, positionStage, badges, riskFolded, foldReasons, inWatchlist]
+      properties:
+        rank: { type: integer }
+        code: { type: string }
+        thscode: { type: string }
+        name: { type: string }
+        board: { $ref: '#/components/schemas/BoardCode' }
+        boardAllowed: { type: boolean }
+        isBenchmarkLeader: { type: boolean }
+        benchmarkNote: { type: string, nullable: true }
+        sectorName: { type: string }
+        latestClose: { type: string, nullable: true }
+        change1dPct: { type: string, nullable: true }
+        return10dPct: { type: string, nullable: true }
+        rsRatio: { type: string, nullable: true }
+        avgTurnover20d: { type: string, nullable: true }
+        score: { type: number }
+        positionStage: { type: string, enum: [LOW_LURK, MILD_START, HIGH_SPECULATION, UNKNOWN] }
+        badges:
+          type: array
+          items: { $ref: '#/components/schemas/RadarBadgeDto' }
+        riskFolded: { type: boolean }
+        foldReasons:
+          type: array
+          items: { type: string }
+        inWatchlist: { type: boolean }
+
+    RadarEventSummaryDto:
+      type: object
+      required: [id, tradeDate, publishedAt, tier, sourceType, sourceTypeLabel, sourceName, originalTitle, zhTitle, anchoredSectors, crowdingStage, crowdingLabel, holdingRelated, bookmarked, riskFoldedCount, llmUsed, llmDegraded, pushStatus]
+      properties:
+        id: { type: integer }
+        tradeDate: { type: string }
+        publishedAt: { type: string }
+        tier: { type: string, enum: [S, A, B] }
+        sourceType: { type: string, enum: [THS_FLASH, THS_TOPIC, THS_ANOMALY, SEC_8K, GLOBAL_RSS, COMMODITY] }
+        sourceTypeLabel: { type: string }
+        sourceName: { type: string }
+        originalTitle: { type: string }
+        zhTitle: { type: string }
+        sourceUrl: { type: string, nullable: true }
+        anchoredSectors:
+          type: array
+          items: { type: string }
+        crowdingStage: { type: string, enum: [LURKING, MAIN_DIVERGENCE, OVERHEATED, NEW_CONCEPT] }
+        crowdingLabel: { type: string }
+        holdingRelated: { type: boolean }
+        bookmarked: { type: boolean }
+        riskFoldedCount: { type: integer }
+        llmUsed: { type: boolean }
+        llmDegraded: { type: boolean }
+        pushStatus: { type: string }
+
+    RadarEventDetailDto:
+      type: object
+      required: [id, tradeDate, publishedAt, tier, sourceType, sourceTypeLabel, sourceName, originalTitle, zhTitle, originalSnippet, plainEssence, benefitChain, pressureChain, anchoredSectors, crowdingStage, crowdingLabel, benchmarkLeaders, coreCandidates, riskFoldedCandidates, riskFoldedCount, llmUsed, llmDegraded, holdingRelated, bookmarked, pushStatus]
+      properties:
+        id: { type: integer }
+        tradeDate: { type: string }
+        publishedAt: { type: string }
+        tier: { type: string, enum: [S, A, B] }
+        sourceType: { type: string, enum: [THS_FLASH, THS_TOPIC, THS_ANOMALY, SEC_8K, GLOBAL_RSS, COMMODITY] }
+        sourceTypeLabel: { type: string }
+        sourceName: { type: string }
+        originalTitle: { type: string }
+        zhTitle: { type: string }
+        originalSnippet: { type: string }
+        sourceUrl: { type: string, nullable: true }
+        plainEssence: { type: string }
+        benefitChain:
+          type: array
+          items: { $ref: '#/components/schemas/RadarChainItemDto' }
+        pressureChain:
+          type: array
+          items: { $ref: '#/components/schemas/RadarChainItemDto' }
+        anchoredSectors:
+          type: array
+          items: { type: string }
+        crowdingStage: { type: string, enum: [LURKING, MAIN_DIVERGENCE, OVERHEATED, NEW_CONCEPT] }
+        crowdingLabel: { type: string }
+        benchmarkLeaders:
+          type: array
+          items: { $ref: '#/components/schemas/RadarStockCardDto' }
+        coreCandidates:
+          type: array
+          items: { $ref: '#/components/schemas/RadarStockCardDto' }
+        riskFoldedCandidates:
+          type: array
+          items: { $ref: '#/components/schemas/RadarStockCardDto' }
+        riskFoldedCount: { type: integer }
+        llmUsed: { type: boolean }
+        llmDegraded: { type: boolean }
+        holdingRelated: { type: boolean }
+        bookmarked: { type: boolean }
+        pushStatus: { type: string }
+
+    RadarEventPageApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data:
+          type: object
+          required: [items, total, page, pageSize]
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/RadarEventSummaryDto' }
+            total: { type: integer }
+            page: { type: integer }
+            pageSize: { type: integer }
+
+    RadarEventDetailApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/RadarEventDetailDto' }
+
+    RadarSandboxAnalyzeRequest:
+      type: object
+      required: [inputText]
+      properties:
+        inputText: { type: string, minLength: 10, maxLength: 3000 }
+        onlyAllowedBoards: { type: boolean, default: true }
+        foldRiskStocks: { type: boolean, default: true }
+        forceLocalFallback: { type: boolean, default: false }
+
+    RadarSandboxRecordDto:
+      type: object
+      required: [id, createdTradeDate, createdAt, inputText, inputPreview, onlyAllowedBoards, foldRiskStocks, llmUsed, llmDegraded, zhTitle, plainEssence, benefitChain, pressureChain, anchoredSectors, crowdingStage, crowdingLabel, benchmarkLeaders, coreCandidates, riskFoldedCandidates, riskFoldedCount, top3Stocks]
+      properties:
+        id: { type: integer }
+        createdTradeDate: { type: string }
+        createdAt: { type: string }
+        inputText: { type: string }
+        inputPreview: { type: string }
+        onlyAllowedBoards: { type: boolean }
+        foldRiskStocks: { type: boolean }
+        llmUsed: { type: boolean }
+        llmDegraded: { type: boolean }
+        zhTitle: { type: string }
+        plainEssence: { type: string }
+        benefitChain:
+          type: array
+          items: { $ref: '#/components/schemas/RadarChainItemDto' }
+        pressureChain:
+          type: array
+          items: { $ref: '#/components/schemas/RadarChainItemDto' }
+        anchoredSectors:
+          type: array
+          items: { type: string }
+        crowdingStage: { type: string, enum: [LURKING, MAIN_DIVERGENCE, OVERHEATED, NEW_CONCEPT] }
+        crowdingLabel: { type: string }
+        benchmarkLeaders:
+          type: array
+          items: { $ref: '#/components/schemas/RadarStockCardDto' }
+        coreCandidates:
+          type: array
+          items: { $ref: '#/components/schemas/RadarStockCardDto' }
+        riskFoldedCandidates:
+          type: array
+          items: { $ref: '#/components/schemas/RadarStockCardDto' }
+        riskFoldedCount: { type: integer }
+        top3Stocks:
+          type: array
+          items: { type: string }
+        ret1dSector: { type: string, nullable: true }
+        ret1dTop3: { type: string, nullable: true }
+        ret3dSector: { type: string, nullable: true }
+        ret3dTop3: { type: string, nullable: true }
+        ret5dSector: { type: string, nullable: true }
+        ret5dTop3: { type: string, nullable: true }
+        ret10dSector: { type: string, nullable: true }
+        ret10dTop3: { type: string, nullable: true }
+
+    RadarSandboxDetailApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/RadarSandboxRecordDto' }
+
+    RadarSandboxPageApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data:
+          type: object
+          required: [items, total, page, pageSize]
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/RadarSandboxRecordDto' }
+            total: { type: integer }
+            page: { type: integer }
+            pageSize: { type: integer }
+
+    RadarQuickAddWatchlistRequest:
+      type: object
+      required: [code]
+      properties:
+        code: { type: string, pattern: '^[0-9]{6}$' }
+        runKronosNow: { type: boolean, default: false }
+        confirmUnallowedBoard: { type: boolean, default: false }
+
+    RadarKronosTaskResultDto:
+      type: object
+      required: [code, name, kronosStatus, deviceUsed, points]
+      properties:
+        code: { type: string }
+        name: { type: string }
+        asOfDate: { type: string, nullable: true }
+        latestClose: { type: string, nullable: true }
+        buyLow: { type: string, nullable: true }
+        buyHigh: { type: string, nullable: true }
+        stopLossPrice: { type: string, nullable: true }
+        targetPrice: { type: string, nullable: true }
+        rrRatio: { type: string, nullable: true }
+        kronosStatus: { type: string, enum: [OK, UNAVAILABLE, SKIPPED] }
+        deviceUsed: { type: string }
+        inferenceMs: { type: integer, nullable: true }
+        points:
+          type: array
+          items: { $ref: '#/components/schemas/KronosPointDto' }
+
+    RadarQuickAddWatchlistApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data:
+          type: object
+          required: [code, name, board, boardAllowed, added, alreadyExists, requiresBoardConfirm, hint]
+          properties:
+            code: { type: string }
+            name: { type: string }
+            board: { $ref: '#/components/schemas/BoardCode' }
+            boardAllowed: { type: boolean }
+            added: { type: boolean }
+            alreadyExists: { type: boolean }
+            requiresBoardConfirm: { type: boolean }
+            hint: { type: string }
+            taskId: { type: string, nullable: true }
+            taskStatus: { type: string, nullable: true }
+            immediateResult:
+              anyOf:
+                - $ref: '#/components/schemas/RadarKronosTaskResultDto'
+                - type: 'null'
+
+    RadarKronosTaskApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data:
+          type: object
+          required: [taskId, code, status, createdAt]
+          properties:
+            taskId: { type: string }
+            code: { type: string }
+            status: { type: string, enum: [PENDING, RUNNING, SUCCESS, FAILED] }
+            result:
+              anyOf:
+                - $ref: '#/components/schemas/RadarKronosTaskResultDto'
+                - type: 'null'
+            errorMessage: { type: string, nullable: true }
+            createdAt: { type: string }
+            finishedAt: { type: string, nullable: true }
+
+    RadarStockCheckupDto:
+      type: object
+      required: [code, name, sectors, upstreamCommodities, usTechMappings, checkupItems, badges, recentEvents, calendarSourceOk]
+      properties:
+        code: { type: string }
+        name: { type: string }
+        sectors:
+          type: array
+          items: { type: string }
+        sectorCrowding:
+          anyOf:
+            - $ref: '#/components/schemas/RadarSectorCrowdingDto'
+            - type: 'null'
+        upstreamCommodities:
+          type: array
+          items: { $ref: '#/components/schemas/RadarCommoditySignalDto' }
+        usTechMappings:
+          type: array
+          items: { $ref: '#/components/schemas/RadarUsTechBenchmarkDto' }
+        checkupItems:
+          type: array
+          items: { $ref: '#/components/schemas/RadarBadgeDto' }
+        badges:
+          type: array
+          items: { $ref: '#/components/schemas/RadarBadgeDto' }
+        recentEvents:
+          type: array
+          items: { $ref: '#/components/schemas/RadarEventSummaryDto' }
+        calendarSourceOk: { type: boolean }
+        calendarNote: { type: string, nullable: true }
+
+    RadarStockCheckupApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/RadarStockCheckupDto' }
+
+    RadarRssSourceDto:
+      type: object
+      required: [id, name, url, category, isPreset, enabled, consecutiveFailures]
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        url: { type: string }
+        category: { type: string }
+        isPreset: { type: boolean }
+        enabled: { type: boolean }
+        consecutiveFailures: { type: integer }
+        lastOkAt: { type: string, nullable: true }
+        lastErrorAt: { type: string, nullable: true }
+        lastErrorMsg: { type: string, nullable: true }
+
+    RadarRssCreateRequest:
+      type: object
+      required: [name, url]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 60 }
+        url: { type: string }
+        category: { type: string, default: CUSTOM }
+        enabled: { type: boolean, default: true }
+
+    RadarRssUpdateRequest:
+      type: object
+      properties:
+        name: { type: string, minLength: 1, maxLength: 60 }
+        url: { type: string }
+        category: { type: string }
+        enabled: { type: boolean }
+
+    RadarRssItemApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/RadarRssSourceDto' }
+
+    RadarSettingsDto:
+      type: object
+      required: [yahooEnabled, secEnabled, secUserAgent, rssEnabled, akshareEnabled, usTechSymbols, premarketBatchTime, postmarketBatchTime, intradayIntervalMin, sTierPushEnabled, sTierDailyLimit, commodity1dPctThreshold, commodity5dPctThreshold, receipt5dDropThreshold, crowdingOverheatPct, crowdingWindowDays, highPos10dPct, highPos20dPct, unlockRatioThresholdPct, earningsBlindboxDays, rssSources, sourceHealth]
+      properties:
+        yahooEnabled: { type: boolean }
+        secEnabled: { type: boolean }
+        secUserAgent: { type: string }
+        rssEnabled: { type: boolean }
+        akshareEnabled: { type: boolean }
+        usTechSymbols:
+          type: array
+          items: { type: string }
+        premarketBatchTime: { type: string }
+        postmarketBatchTime: { type: string }
+        intradayIntervalMin: { type: integer }
+        sTierPushEnabled: { type: boolean }
+        sTierDailyLimit: { type: integer }
+        commodity1dPctThreshold: { type: string }
+        commodity5dPctThreshold: { type: string }
+        receipt5dDropThreshold: { type: string }
+        crowdingOverheatPct: { type: integer }
+        crowdingWindowDays: { type: integer, enum: [120, 250] }
+        highPos10dPct: { type: integer }
+        highPos20dPct: { type: integer }
+        unlockRatioThresholdPct: { type: string }
+        earningsBlindboxDays: { type: integer }
+        rssSources:
+          type: array
+          items: { $ref: '#/components/schemas/RadarRssSourceDto' }
+        sourceHealth:
+          type: array
+          items: { $ref: '#/components/schemas/RadarSourceHealthDto' }
+
+    RadarSettingsUpdateRequest:
+      type: object
+      properties:
+        yahooEnabled: { type: boolean }
+        secEnabled: { type: boolean }
+        secUserAgent: { type: string }
+        rssEnabled: { type: boolean }
+        akshareEnabled: { type: boolean }
+        usTechSymbols:
+          type: array
+          items: { type: string }
+        premarketBatchTime: { type: string }
+        postmarketBatchTime: { type: string }
+        intradayIntervalMin: { type: integer }
+        sTierPushEnabled: { type: boolean }
+        sTierDailyLimit: { type: integer }
+        commodity1dPctThreshold: { type: string }
+        commodity5dPctThreshold: { type: string }
+        receipt5dDropThreshold: { type: string }
+        crowdingOverheatPct: { type: integer }
+        crowdingWindowDays: { type: integer, enum: [120, 250] }
+        highPos10dPct: { type: integer }
+        highPos20dPct: { type: integer }
+        unlockRatioThresholdPct: { type: string }
+        earningsBlindboxDays: { type: integer }
+
+    RadarSettingsApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data: { $ref: '#/components/schemas/RadarSettingsDto' }
+
+    RadarSourceTestRequest:
+      type: object
+      required: [source]
+      properties:
+        source: { type: string, enum: [YAHOO, SEC_EDGAR, RSS, THS_FUTURES, AKSHARE] }
+        rssId: { type: integer, nullable: true }
+        secUserAgent: { type: string, nullable: true }
+
+    RadarSourceTestApiResponse:
+      type: object
+      required: [code, message, requestId, data]
+      properties:
+        code: { type: string, enum: [OK] }
+        message: { type: string }
+        requestId: { type: string }
+        data:
+          type: object
+          required: [ok, latencyMs, message, sampleCount]
+          properties:
+            ok: { type: boolean }
+            latencyMs: { type: integer }
+            message: { type: string }
+            sampleCount: { type: integer }
