@@ -274,7 +274,7 @@ it("全部契约映射", () => {
     Object.values(v).forEach(check);
   };
   check(spec);
-  expect(Object.keys(routes)).toHaveLength(45);
+  expect(Object.keys(routes)).toHaveLength(70);
   expect(signals.TRAILING_STOP).toBe("移动止盈");
   expect(pushes.FAILED).toBe("推送失败");
   expect(temperature.RED).toBe("红灯·防守期");
@@ -306,8 +306,8 @@ it.each([false, true])("预测通道、均线与红阳绿阴 %s", (dark) => {
   const { series, xAxis, tooltip } = options(detail, dark);
   if (!("itemStyle" in series[0]) || !("areaStyle" in series[6]))
     throw Error("图表类型错误");
-  expect(series[0].itemStyle?.color).toBe(dark ? "#ff727c" : "#d52a40");
-  expect(series[0].itemStyle?.color0).toBe(dark ? "#34d3a0" : "#008458");
+  expect(series[0].itemStyle?.color).toBe(dark ? "#F87171" : "#DC2626");
+  expect(series[0].itemStyle?.color0).toBe(dark ? "#34D399" : "#059669");
   expect(series[0].markArea?.data[0][0].yAxis).toBe(9.7);
   expect(series[0].markLine?.data.map((x) => x.lineStyle.type)).toEqual([
     "dashed",

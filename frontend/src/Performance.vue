@@ -9,9 +9,11 @@ import {
   TooltipComponent,
 } from "echarts/components";
 import { CanvasRenderer } from "echarts/renderers";
+import { NEmpty } from "naive-ui";
 import { useDesk } from "./api";
 import { tone } from "./labels";
 import { performanceOptions, type PerformanceData } from "./performance";
+
 use([
   LineChart,
   GridComponent,
@@ -19,9 +21,11 @@ use([
   TooltipComponent,
   CanvasRenderer,
 ]);
+
 const props = defineProps<{ data: PerformanceData }>();
-const desk = useDesk(),
-  el = ref<HTMLDivElement>();
+const desk = useDesk();
+const el = ref<HTMLDivElement>();
+
 const metrics = computed(() => {
   const d = props.data;
   return [
@@ -52,6 +56,7 @@ const metrics = computed(() => {
       : { label: "总交易笔数", value: d.totalTrades },
   ];
 });
+
 watchEffect(
   (cancel) => {
     if (!el.value) return;
@@ -62,19 +67,24 @@ watchEffect(
   { flush: "post" },
 );
 </script>
+
 <template>
-  <div class="grid grid-cols-2 gap-4 md:grid-cols-3 xl:grid-cols-6 mb-5">
-    <div v-for="m in metrics" :key="m.label">
-      <small>{{ m.label }}</small><strong
+  <div class="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6 mb-5 num">
+    <div v-for="m in metrics" :key="m.label" class="bento-inner">
+      <span class="metric-label">{{ m.label }}</span>
+      <span
+        class="metric-value"
         :class="m.color === 'muted' ? '' : m.color"
-        >{{ m.value == null ? "—" : m.value + (m.pct ? "%" : "") }}</strong
       >
+        {{ m.value == null ? "—" : m.value + (m.pct ? "%" : "") }}
+      </span>
     </div>
   </div>
+
   <div
     v-if="'navCurve' in data ? data.navCurve.length : data.equityCurve.length"
     ref="el"
-    :style="{ height: 'navCurve' in data ? '290px' : '410px' }"
+    :style="{ height: 'navCurve' in data ? '290px' : '410px', width: '100%' }"
     role="img"
     :aria-label="
       'navCurve' in data
@@ -82,5 +92,5 @@ watchEffect(
         : '策略与沪深300净值及回撤'
     "
   ></div>
-  <p v-else class="muted">暂无曲线数据</p>
+  <NEmpty v-else description="暂无曲线数据" size="small" />
 </template>

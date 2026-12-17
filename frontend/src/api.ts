@@ -5,15 +5,27 @@ import {
   type Operations,
   type ErrorResponse,
   type TradeSide,
+  type TemperatureDto,
+  type SentinelStatusDto,
+  type RadarRunTriggerRequest,
+  type RadarSandboxAnalyzeRequest,
+  type RadarQuickAddWatchlistRequest,
+  type RadarSettingsUpdateRequest,
+  type RadarSourceTestRequest,
+  type RadarRssCreateRequest,
+  type RadarRssUpdateRequest,
 } from "./contract";
+
 export const errors: Record<string, string> = {
   VALIDATION_ERROR: "请核对输入内容",
   T1_INSUFFICIENT: "今日可卖股数不足",
   LOT_SIZE_INVALID: "股数不符合整手规则",
-  TASK_CONFLICT: "已有选股或回测任务运行中",
+  TASK_CONFLICT: "已有选股、雷达或回测任务运行中",
+  RATE_LIMITED: "操作过于频繁，请稍后再试",
   NOT_FOUND: "暂无对应记录",
   UPSTREAM_ERROR: "上游服务暂不可用",
 };
+
 export class Fault extends Error {
   constructor(
     public code: string,
@@ -23,6 +35,7 @@ export class Fault extends Error {
     super(message || errors[code] || "请求失败，请稍后重试");
   }
 }
+
 export async function api<K extends keyof Operations>(
   key: K,
   ...args: {} extends Operations[K]["params"]
@@ -94,6 +107,57 @@ export async function api<K extends keyof Operations>(
     );
   }
 }
+
+// ===== V2.0 Industry Catalyst Radar Typed Client Helpers =====
+export const radarApi = {
+  getOverview: () => api("getRadarOverview"),
+  triggerRun: (body?: RadarRunTriggerRequest) =>
+    api("triggerRadarRun", body ? { body } : undefined),
+  getLatestRun: () => api("getLatestRadarRun"),
+  listCommodities: (params?: Operations["listRadarCommodities"]["params"]) =>
+    api("listRadarCommodities", params),
+  exportCommodities: (params?: Operations["exportRadarCommodities"]["params"]) =>
+    api("exportRadarCommodities", params),
+  listSectorCrowding: (
+    params?: Operations["listRadarSectorCrowding"]["params"],
+  ) => api("listRadarSectorCrowding", params),
+  listEvents: (params?: Operations["listRadarEvents"]["params"]) =>
+    api("listRadarEvents", params),
+  exportEvents: (params?: Operations["exportRadarEvents"]["params"]) =>
+    api("exportRadarEvents", params),
+  getEventDetail: (eventId: number, hideUnallowedBoards = false) =>
+    api("getRadarEventDetail", { eventId, hideUnallowedBoards }),
+  toggleEventBookmark: (eventId: number, bookmarked: boolean) =>
+    api("toggleRadarEventBookmark", { eventId, body: { bookmarked } }),
+  analyzeSandbox: (body: RadarSandboxAnalyzeRequest) =>
+    api("analyzeRadarSandbox", { body }),
+  listSandboxHistory: (
+    params?: Operations["listRadarSandboxHistory"]["params"],
+  ) => api("listRadarSandboxHistory", params),
+  exportSandboxHistory: (
+    params?: Operations["exportRadarSandboxHistory"]["params"],
+  ) => api("exportRadarSandboxHistory", params),
+  getSandboxDetail: (runId: number) =>
+    api("getRadarSandboxDetail", { runId }),
+  deleteSandboxRun: (runId: number) =>
+    api("deleteRadarSandboxRun", { runId }),
+  quickAddWatchlist: (body: RadarQuickAddWatchlistRequest) =>
+    api("quickAddWatchlistFromRadar", { body }),
+  getKronosTask: (taskId: string) => api("getRadarKronosTask", { taskId }),
+  getStockCheckup: (code: string) => api("getStockRadarCheckup", { code }),
+  getSettings: () => api("getRadarSettings"),
+  updateSettings: (body: RadarSettingsUpdateRequest) =>
+    api("updateRadarSettings", { body }),
+  resetSettings: () => api("resetRadarSettings"),
+  testSource: (body: RadarSourceTestRequest) =>
+    api("testRadarSource", { body }),
+  createRssSource: (body: RadarRssCreateRequest) =>
+    api("createRadarRssSource", { body }),
+  updateRssSource: (rssId: number, body: RadarRssUpdateRequest) =>
+    api("updateRadarRssSource", { rssId, body }),
+  deleteRssSource: (rssId: number) => api("deleteRadarRssSource", { rssId }),
+};
+
 export function resource<T>(load: () => Promise<T>) {
   const data = shallowRef<T>(),
     error = ref(""),
@@ -118,12 +182,14 @@ export function resource<T>(load: () => Promise<T>) {
   });
   return { data, error, loading, retry: () => version.value++ };
 }
+
 export function poll(ms: number, fn: () => void) {
   const id = setInterval(() => {
     if (!document.hidden) fn();
   }, ms);
   onScopeDispose(() => clearInterval(id));
 }
+
 export interface Seed {
   code?: string;
   name?: string;
@@ -134,18 +200,24 @@ export interface Seed {
   targetProfitPrice?: string;
   suggestedShares?: number;
 }
+
 export const useDesk = defineStore("desk", () => {
   const dark = ref(window.localStorage.getItem("theme") === "dark"),
+    sidebarCollapsed = ref(false),
     notice = ref(""),
     revision = ref(0),
     trade = ref<{ seed: Seed; side: TradeSide | "risk" }>(),
-    busy = ref(false);
+    busy = ref(false),
+    headerTemperature = shallowRef<TemperatureDto | null>(null),
+    headerSentinel = shallowRef<SentinelStatusDto | null>(null);
   let timer: number;
+
   function tell(msg: string) {
     notice.value = msg;
     clearTimeout(timer);
     timer = window.setTimeout(() => (notice.value = ""), 6000);
   }
+
   async function act(fn: () => Promise<string | void>) {
     if (busy.value) return;
     busy.value = true;
@@ -157,16 +229,41 @@ export const useDesk = defineStore("desk", () => {
       busy.value = false;
     }
   }
+
   function book(seed: Seed = {}, side: TradeSide | "risk" = "BUY") {
     trade.value = { seed, side };
   }
-  return { dark, trade, notice, revision, book, tell, act, busy };
+
+  function syncHeader(
+    temperature?: TemperatureDto | null,
+    sentinel?: SentinelStatusDto | null,
+  ) {
+    if (temperature !== undefined) headerTemperature.value = temperature;
+    if (sentinel !== undefined) headerSentinel.value = sentinel;
+  }
+
+  return {
+    dark,
+    sidebarCollapsed,
+    trade,
+    notice,
+    revision,
+    headerTemperature,
+    headerSentinel,
+    book,
+    tell,
+    act,
+    syncHeader,
+    busy,
+  };
 });
+
 export function date(offset = 0) {
   return new Date(Date.now() + offset * 86400000).toLocaleDateString("sv-SE", {
     timeZone: "Asia/Shanghai",
   });
 }
+
 const filenames = new WeakMap<Blob, string>();
 export function excelName(header: string) {
   const encoded = header.match(
@@ -189,6 +286,7 @@ export function excelName(header: string) {
     }
   }
 }
+
 export async function download(blob: Blob, title: string) {
   const magic = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
   if (magic.join() !== "80,75,3,4")
