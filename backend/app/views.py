@@ -512,6 +512,7 @@ LABELS = dict(
     NEGATIVE_NEWS="利空消息",
     POSITIVE_NEWS="利好消息",
     LOW_BUY="低吸买点",
+    BREAKOUT_BUY="突破买点",
     EX_DIVIDEND="除权折算",
     BRIEF_PREMARKET="盘前简报",
     BRIEF_CLOSE="收盘简报",

@@ -614,7 +614,7 @@ def committee(entries, s, deadline, online=True):
 
     endpoint = s.get("llm_base_url") or ""
 
-    def ask(group, first, count):
+    def ask(group, first, count, eliminated=None):
         nonlocal endpoint
         allowed = {e["code"] for e in group}
         prompt = (
@@ -660,6 +660,10 @@ def committee(entries, s, deadline, online=True):
                         if not isinstance(code, str) or code not in allowed:
                             meta["hallucination_dropped_count"] += 1
                             continue
+                        if eliminated is not None and key == "eliminated":
+                            reason = item.get("reason")
+                            if isinstance(reason, str) and reason.strip():
+                                eliminated[code] = reason.strip()
                         if first and key == "selected":
                             result[code] = item
                         if (
@@ -693,11 +697,14 @@ def committee(entries, s, deadline, online=True):
         for idx in range(min(n, len(pool))):
             group = pool[idx::n]
             count = 12 // n
-            chosen = ask(group, True, count)
+            eliminated = {}
+            chosen = ask(group, True, count, eliminated)
             by_code = {x["code"]: x for x in group}
             for e in group:
                 e["preliminary_reason"] = str(
-                    chosen.get(e["code"], {}).get("reason", "初审未晋级")
+                    chosen.get(e["code"], {}).get("reason")
+                    or eliminated.get(e["code"])
+                    or "初审未晋级"
                 )
             if chosen:
                 promoted.extend(by_code[k] for k in list(chosen)[:count])

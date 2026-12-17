@@ -4,7 +4,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
-from . import backup_service, config, funnel, ledger, news, paper, radar
+from . import backup_service, config, funnel, ledger, news, paper, radar, v3_engine
 from .adapters import ths
 from .adapters.quote_router import Router
 from .db import (
@@ -385,6 +385,9 @@ def poll(force=False):
                 rows(c, "select * from portfolio_positions") if due["portfolio"] else []
             )
             watches = watch(c) if due["watchlist"] else []
+            if watches:
+                engine = v3_engine.read(c)
+                style_floor = D(engine["min_rr_" + engine["strategy_style"].lower()])
             picks = watch(c, paper=True) if live and due["watchlist"] else []
             held = (
                 rows(c, "select thscode from paper_positions")
@@ -452,16 +455,22 @@ def poll(force=False):
         if allowed:
             for w in watches:
                 q = quotes.get(w["thscode"])
+                is_v3 = w.get("stage_status") == "FINAL_SELECTED" or w.get("pick_style")
+                floor = style_floor if is_v3 else D(s["min_rr_ratio"])
                 if (
                     q
                     and D(w["buy_low"]) <= D(q[0]) <= D(w["buy_high"])
-                    and D(w["rr_ratio"]) >= D(s["min_rr_ratio"])
+                    and D(w["rr_ratio"]) >= floor
                 ):
-                    text = f"现价 {q[0]}，低吸 {w['buy_low']} 至 {w['buy_high']}，建议 {w['suggested_shares']} 股约 {w['suggested_amount']} 元，止损 {w['stop_loss_price']}，目标 {w['target_price']}，盈亏比 {w['rr_ratio']}。"
+                    breakout = w.get("pick_style") == "BREAKOUT"
+                    action = "突破确认" if breakout else "低吸"
+                    text = f"现价 {q[0]}，{action} {w['buy_low']} 至 {w['buy_high']}，建议 {w['suggested_shares']} 股约 {w['suggested_amount']} 元，止损 {w['stop_loss_price']}，目标 {w['target_price']}，盈亏比 {w['rr_ratio']}。"
+                    if breakout:
+                        text += f"若开盘跳空超过买点上限 {engine['breakout_gap_abort_pct']}%，今日放弃，切勿追高。"
                     pool.submit(
                         emit,
                         "LOW_BUY",
-                        "【低吸买点】" + w["name"],
+                        f"【{action}买点】" + w["name"],
                         text,
                         "GREEN",
                         "WATCHLIST",
