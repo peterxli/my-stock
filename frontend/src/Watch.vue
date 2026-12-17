@@ -1,5 +1,21 @@
 <script setup lang="ts">
 import { ref } from "vue";
+import {
+  NButton,
+  NInput,
+  NCheckbox,
+  NTag,
+  NAlert,
+  NModal,
+  NEmpty,
+} from "naive-ui";
+import {
+  Plus,
+  Search as SearchIcon,
+  RotateCcw,
+  Save,
+  Trash2,
+} from "@lucide/vue";
 import { api, useDesk } from "./api";
 import { listing } from "./list";
 import { cn } from "./labels";
@@ -12,17 +28,38 @@ import type {
 import Search from "./Search.vue";
 import Pager from "./Pager.vue";
 import State from "./State.vue";
-const desk = useDesk(),
-  show = ref(false),
-  pending = ref<StockSearchItemDto>();
-const { data, error, loading, retry, page, pages, size, draft, reset, search } =
-  listing({ keyword: "" }, (q) => api("listWatchlist", q));
+
+const desk = useDesk();
+const show = ref(false);
+const pending = ref<StockSearchItemDto>();
+const removeTarget = ref<string | null>(null);
+
+const {
+  data,
+  error,
+  loading,
+  retry,
+  page,
+  pages,
+  size,
+  draft,
+  reset,
+  search,
+} = listing<WatchlistItemDto>({ keyword: "" }, (q) =>
+  api("listWatchlist", {
+    ...q,
+    page: Number(q.page),
+    pageSize: Number(q.pageSize) as 50 | 200,
+  }),
+);
+
 const fields = {
   customBuyLow: "低吸下限",
   customBuyHigh: "低吸上限",
   customStopLoss: "自定义止损",
   customTargetPrice: "目标价",
-};
+} as const;
+
 function add(s: StockSearchItemDto, confirmed = false) {
   if (!s.boardAllowed && !confirmed) {
     pending.value = s;
@@ -38,6 +75,7 @@ function add(s: StockSearchItemDto, confirmed = false) {
     return "已添加 " + s.name;
   });
 }
+
 function save(s: WatchlistItemDto) {
   const body: WatchlistUpdateRequest = {
     intradayWatchEnabled: s.intradayWatchEnabled,
@@ -61,72 +99,161 @@ function save(s: WatchlistItemDto) {
     retry();
   });
 }
-function remove(code: string) {
-  if (confirm("确定移出自选观察股？"))
-    desk.act(async () => {
-      await api("deleteWatchlistItem", { code });
-      retry();
-    });
+
+function confirmRemove() {
+  const code = removeTarget.value;
+  if (!code) return;
+  removeTarget.value = null;
+  desk.act(async () => {
+    await api("deleteWatchlistItem", { code });
+    retry();
+  });
 }
 </script>
+
 <template>
-  <section class="panel">
-    <form class="row" @submit.prevent="search">
-      <input
-        v-model="draft.keyword"
-        aria-label="查询自选"
+  <section class="bento-card">
+    <form class="row mb-3" @submit.prevent="search">
+      <NInput
+        v-model:value="draft.keyword"
         placeholder="股票代码 / 名称"
-      /><button>查询</button><button type="button" @click="reset">重置</button
-      ><button class="primary" type="button" @click="show = !show">
+        clearable
+        size="small"
+        style="width: 210px"
+        :input-props="{ 'aria-label': '查询自选' }"
+      >
+        <template #prefix><SearchIcon :size="14" class="muted-text" /></template>
+      </NInput>
+      <NButton attr-type="submit" size="small">查询</NButton>
+      <NButton size="small" @click="reset">
+        <template #icon><RotateCcw :size="13" /></template>
+        重置
+      </NButton>
+      <NButton
+        size="small"
+        type="primary"
+        class="desktop-push"
+        @click="show = !show"
+      >
+        <template #icon><Plus :size="14" /></template>
         + 添加自选股
-      </button>
+      </NButton>
     </form>
-    <Search v-if="show" @pick="add" @typing="pending = undefined" />
-    <p class="hint" v-if="pending">
-      该股属于当前未开启的『{{
-        cn(pending.board)
-      }}』，是否仍加入自选仅作观察？（开启板块权限后将自动纳入标准选股）<button
-        @click="add(pending, true)"
-      >
-        确认加入 {{ pending.name }}</button
-      ><button @click="pending = undefined">取消</button>
-    </p>
-    <State :error :loading :retry />
-    <template v-if="data"
-      ><p v-if="!data.total">
-        还没有添加自选观察股 / 点击「+ 添加自选股」，盘后将自动用 Kronos
-        与大模型帮你一并体检和评估
-      </p>
-      <form
-        class="row line"
-        v-for="s in data.items"
-        :key="s.code"
-        novalidate
-        @submit.prevent="save(s)"
-      >
-        <RouterLink :to="'/stock/' + s.code"
-          >{{ s.name }} {{ s.code }}</RouterLink
-        ><small
-          >{{ cn(s.board) }} {{ s.boardAllowed ? "" : "仅观察" }} · 现价
-          {{ s.latestPrice ?? "—" }} · 盈亏比
-          {{ s.latestRrRatio ?? "—" }}</small
+
+    <div v-if="show" class="bento-inner mb-3">
+      <Search @pick="add" @typing="pending = undefined" />
+    </div>
+
+    <NAlert v-if="pending" type="warning" class="mb-3">
+      <div class="row justify-between">
+        <span>
+          该股属于当前未开启的『{{ cn(pending.board) }}』，是否仍加入自选仅作观察？（开启板块权限后将自动纳入标准选股）
+        </span>
+        <div class="row">
+          <NButton size="tiny" type="warning" @click="add(pending, true)">
+            确认加入 {{ pending.name }}
+          </NButton>
+          <NButton size="tiny" @click="pending = undefined">取消</NButton>
+        </div>
+      </div>
+    </NAlert>
+
+    <State :error="error" :loading="loading" :retry="retry" />
+
+    <template v-if="data">
+      <NEmpty
+        v-if="!data.total"
+        description="还没有添加自选观察股 / 点击「+ 添加自选股」，盘后将自动用 Kronos 与大模型帮你一并体检和评估"
+      />
+
+      <div v-else class="flex flex-col gap-3">
+        <form
+          v-for="s in data.items"
+          :key="s.code"
+          class="bento-inner line flex flex-col gap-3"
+          novalidate
+          @submit.prevent="save(s)"
         >
-        <label v-for="(label, k) in fields"
-          >{{ label
-          }}<input
-            class="short"
-            inputmode="decimal"
-            pattern="[0-9]+([.][0-9]{1,4})?"
-            v-model="s[k]" /></label
-        ><label
-          ><input
-            type="checkbox"
-            v-model="s.intradayWatchEnabled"
-          />纳入明日盘中低吸盯盘</label
-        ><button>保存</button
-        ><button type="button" @click="remove(s.code)">移除</button>
-      </form>
-      <Pager v-model:page="page" v-model:size="size" :pages :total="data.total"
-    /></template>
+          <div class="row justify-between">
+            <div class="row">
+              <RouterLink :to="'/stock/' + s.code" class="link-anchor">
+                {{ s.name }}
+                <span class="num muted-text font-normal">{{ s.code }}</span>
+              </RouterLink>
+              <NTag size="tiny" :bordered="false">
+                {{ cn(s.board) }}{{ s.boardAllowed ? "" : " · 仅观察" }}
+              </NTag>
+            </div>
+            <div class="row num muted-text text-[12px]">
+              <span>现价 {{ s.latestPrice ?? "—" }}</span>
+              <span>· 盈亏比 {{ s.latestRrRatio ?? "—" }}</span>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-2 md:grid-cols-4 gap-2.5">
+            <div
+              v-for="(label, k) in fields"
+              :key="k"
+              class="field-item"
+            >
+              <span class="field-label">{{ label }}</span>
+              <NInput
+                size="small"
+                class="short"
+                :value="s[k] ?? ''"
+                :input-props="{
+                  inputmode: 'decimal',
+                  pattern: '[0-9]+([.][0-9]{1,4})?',
+                  'aria-label': label,
+                }"
+                @update:value="(v: string) => (s[k] = v)"
+              />
+            </div>
+          </div>
+
+          <div class="row justify-between pt-2 border-t border-[var(--line)]">
+            <NCheckbox v-model:checked="s.intradayWatchEnabled">
+              纳入明日盘中低吸盯盘
+            </NCheckbox>
+            <div class="row">
+              <NButton attr-type="submit" size="small" type="primary" secondary>
+                <template #icon><Save :size="13" /></template>
+                保存
+              </NButton>
+              <NButton
+                size="small"
+                quaternary
+                type="error"
+                @click="removeTarget = s.code"
+              >
+                <template #icon><Trash2 :size="13" /></template>
+                移除
+              </NButton>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      <Pager
+        v-model:page="page"
+        v-model:size="size"
+        :pages="pages"
+        :total="data.total"
+      />
+    </template>
+
+    <NModal
+      :show="Boolean(removeTarget)"
+      preset="dialog"
+      type="warning"
+      title="移出自选确认"
+      positive-text="确认移除"
+      negative-text="取消"
+      @positive-click="confirmRemove"
+      @negative-click="removeTarget = null"
+      @close="removeTarget = null"
+    >
+      <p class="m-0">确定移出自选观察股？</p>
+    </NModal>
   </section>
 </template>

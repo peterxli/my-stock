@@ -1,4 +1,4 @@
-// Generated from OpenAPI v1.0.3 by generate.mjs
+// Generated from OpenAPI v2.0.0 by generate.mjs
 export type ErrorFieldDetail = { field: string; message: string };
 export type ErrorResponse = {
   code: string;
@@ -109,6 +109,8 @@ export type PortfolioPositionDto = {
   trailingEnabled: boolean;
   holdingTradingDays: number;
   nearStopLossWarning: boolean;
+  radarBadges?: RadarBadgeDto[];
+  upstreamCommodityHint?: string | null;
 };
 export type PortfolioPositionApiResponse = {
   code: "OK";
@@ -162,6 +164,7 @@ export type DashboardDto = {
   nearMissCount: number;
   candidateEmptyReason:
     "MARKET_RED" | "NO_QUALIFIED_STOCK" | "NOT_RUN_YET" | null | null;
+  globalMacro?: RadarMacroSummaryDto | null;
 };
 export type DashboardApiResponse = {
   code: "OK";
@@ -379,7 +382,8 @@ export type AlertItemDto = {
   tradeDate: string;
   triggeredAt: string;
   level: AlertLevel;
-  queueType: "PORTFOLIO" | "WATCHLIST" | "MARKET" | "BRIEF" | "SYSTEM";
+  queueType:
+    "PORTFOLIO" | "WATCHLIST" | "MARKET" | "BRIEF" | "SYSTEM" | "RADAR";
   code?: string | null;
   name?: string | null;
   signalType: string;
@@ -821,6 +825,486 @@ export type SystemJobsApiResponse = {
   requestId: string;
   data: { health: HealthDto; jobs: SystemJobLogDto[] };
 };
+export type RadarBadgeDto = {
+  key: string;
+  label: string;
+  tone: "POSITIVE" | "WARNING" | "DANGER" | "INFO" | "NEUTRAL";
+  detail?: string | null;
+};
+export type RadarUsTechBenchmarkDto = {
+  symbol: string;
+  name: string;
+  latestPrice?: string | null;
+  changePct: string | null;
+  highlight: boolean;
+  mappedSectors: string[];
+  updatedAt?: string | null;
+};
+export type RadarMacroSummaryDto = {
+  tradeDate: string;
+  capturedAt: string;
+  regime: "TAILWIND" | "NEUTRAL" | "HEADWIND";
+  regimeLabel: string;
+  totalScore: number;
+  cnhRate?: string | null;
+  cnhChangePct?: string | null;
+  cnhDirection: "APPRECIATION" | "DEPRECIATION" | "FLAT" | "UNKNOWN";
+  cnhDirectionLabel: string;
+  tnxYield?: string | null;
+  tnxChangeBp?: string | null;
+  dxyValue?: string | null;
+  dxyChangePct?: string | null;
+  hxcChangePct?: string | null;
+  hstechChangePct?: string | null;
+  soxChangePct?: string | null;
+  usMarketClosed: boolean;
+  plainSummary: string;
+  usTechBenchmarks: RadarUsTechBenchmarkDto[];
+  sourceNotes: string[];
+};
+export type RadarSourceHealthDto = {
+  sourceKey: string;
+  displayName: string;
+  status: "UP" | "DEGRADED" | "PAUSED";
+  lastOkAt?: string | null;
+  lastErrorAt?: string | null;
+  consecutiveFailures: number;
+  latencyMs?: number | null;
+  message: string;
+};
+export type RadarRunDto = {
+  id: number;
+  mode: "PREMARKET" | "POSTMARKET" | "INTRADAY" | "FULL";
+  status: "RUNNING" | "SUCCESS" | "PARTIAL" | "FAILED";
+  rawItemsCount: number;
+  filteredItemsCount: number;
+  noiseReductionPct: string;
+  llmCallsCount: number;
+  eventsCreatedCount: number;
+  alertsSentCount: number;
+  errorMessage?: string | null;
+  startedAt: string;
+  finishedAt?: string | null;
+};
+export type RadarRunTriggerRequest = {
+  mode?: "PREMARKET" | "POSTMARKET" | "INTRADAY" | "FULL";
+  useExternal?: boolean;
+};
+export type RadarRunApiResponse = {
+  code: "OK";
+  message: string;
+  requestId: string;
+  data: RadarRunDto;
+};
+export type RadarRunNullableApiResponse = {
+  code: "OK";
+  message: string;
+  requestId: string;
+  data: RadarRunDto | null;
+};
+export type RadarSectorCrowdingDto = {
+  tradeDate: string;
+  sectorCode: string;
+  sectorName: string;
+  change1dPct?: string | null;
+  turnover: string;
+  marketTotalTurnover: string;
+  turnoverSharePct: string;
+  percentile120d?: string | null;
+  percentile250d?: string | null;
+  activePercentile?: string | null;
+  volumeRatio5To20?: string | null;
+  historyDays: number;
+  crowdingStage: "LURKING" | "MAIN_DIVERGENCE" | "OVERHEATED" | "NEW_CONCEPT";
+  crowdingLabel: string;
+  catalystCount: number;
+};
+export type RadarSectorCrowdingListApiResponse = {
+  code: "OK";
+  message: string;
+  requestId: string;
+  data: { windowDays: number; items: RadarSectorCrowdingDto[] };
+};
+export type RadarCommoditySignalDto = {
+  id: number;
+  tradeDate: string;
+  symbol: string;
+  name: string;
+  marketSource: "YAHOO_GLOBAL" | "THS_FUTURES" | "AKSHARE_SPOT";
+  marketSourceLabel: string;
+  latestPrice?: string | null;
+  unit?: string;
+  change1dPct?: string | null;
+  change5dPct?: string | null;
+  is60dHigh: boolean;
+  receipt5dChangePct?: string | null;
+  basisValue?: string | null;
+  basisStatus: "PREMIUM" | "DISCOUNT" | "FLAT" | "UNKNOWN";
+  basisLabel: string;
+  resonanceLevel:
+    | "STRONG_RESONANCE"
+    | "PRICE_WATCH"
+    | "DESTOCK_LURK"
+    | "NORMAL"
+    | "DROP_WARN";
+  resonanceLabel: string;
+  benefitSectors: string[];
+  pressureSectors: string[];
+  holdingRelated: boolean;
+  dataDelayed: boolean;
+  updatedAt: string;
+};
+export type RadarCommodityPageApiResponse = {
+  code: "OK";
+  message: string;
+  requestId: string;
+  data: {
+    items: RadarCommoditySignalDto[];
+    total: number;
+    page: number;
+    pageSize: number;
+  };
+};
+export type RadarOverviewApiResponse = {
+  code: "OK";
+  message: string;
+  requestId: string;
+  data: {
+    macro: RadarMacroSummaryDto | null;
+    topCrowdingSectors: RadarSectorCrowdingDto[];
+    strongCommodities: RadarCommoditySignalDto[];
+    sourceHealth: RadarSourceHealthDto[];
+    latestRun: RadarRunDto | null;
+  };
+};
+export type RadarChainItemDto = {
+  segment: string;
+  logic: string;
+  sectors: string[];
+};
+export type RadarStockCardDto = {
+  rank: number;
+  code: string;
+  thscode: string;
+  name: string;
+  board: BoardCode;
+  boardAllowed: boolean;
+  isBenchmarkLeader: boolean;
+  benchmarkNote?: string | null;
+  sectorName: string;
+  latestClose?: string | null;
+  change1dPct?: string | null;
+  return10dPct?: string | null;
+  rsRatio?: string | null;
+  avgTurnover20d?: string | null;
+  score: number;
+  positionStage: "LOW_LURK" | "MILD_START" | "HIGH_SPECULATION" | "UNKNOWN";
+  badges: RadarBadgeDto[];
+  riskFolded: boolean;
+  foldReasons: string[];
+  inWatchlist: boolean;
+};
+export type RadarEventSummaryDto = {
+  id: number;
+  tradeDate: string;
+  publishedAt: string;
+  tier: "S" | "A" | "B";
+  sourceType:
+    | "THS_FLASH"
+    | "THS_TOPIC"
+    | "THS_ANOMALY"
+    | "SEC_8K"
+    | "GLOBAL_RSS"
+    | "COMMODITY";
+  sourceTypeLabel: string;
+  sourceName: string;
+  originalTitle: string;
+  zhTitle: string;
+  sourceUrl?: string | null;
+  anchoredSectors: string[];
+  crowdingStage: "LURKING" | "MAIN_DIVERGENCE" | "OVERHEATED" | "NEW_CONCEPT";
+  crowdingLabel: string;
+  holdingRelated: boolean;
+  bookmarked: boolean;
+  riskFoldedCount: number;
+  llmUsed: boolean;
+  llmDegraded: boolean;
+  pushStatus: string;
+};
+export type RadarEventDetailDto = {
+  id: number;
+  tradeDate: string;
+  publishedAt: string;
+  tier: "S" | "A" | "B";
+  sourceType:
+    | "THS_FLASH"
+    | "THS_TOPIC"
+    | "THS_ANOMALY"
+    | "SEC_8K"
+    | "GLOBAL_RSS"
+    | "COMMODITY";
+  sourceTypeLabel: string;
+  sourceName: string;
+  originalTitle: string;
+  zhTitle: string;
+  originalSnippet: string;
+  sourceUrl?: string | null;
+  plainEssence: string;
+  benefitChain: RadarChainItemDto[];
+  pressureChain: RadarChainItemDto[];
+  anchoredSectors: string[];
+  crowdingStage: "LURKING" | "MAIN_DIVERGENCE" | "OVERHEATED" | "NEW_CONCEPT";
+  crowdingLabel: string;
+  benchmarkLeaders: RadarStockCardDto[];
+  coreCandidates: RadarStockCardDto[];
+  riskFoldedCandidates: RadarStockCardDto[];
+  riskFoldedCount: number;
+  llmUsed: boolean;
+  llmDegraded: boolean;
+  holdingRelated: boolean;
+  bookmarked: boolean;
+  pushStatus: string;
+};
+export type RadarEventPageApiResponse = {
+  code: "OK";
+  message: string;
+  requestId: string;
+  data: {
+    items: RadarEventSummaryDto[];
+    total: number;
+    page: number;
+    pageSize: number;
+  };
+};
+export type RadarEventDetailApiResponse = {
+  code: "OK";
+  message: string;
+  requestId: string;
+  data: RadarEventDetailDto;
+};
+export type RadarSandboxAnalyzeRequest = {
+  inputText: string;
+  onlyAllowedBoards?: boolean;
+  foldRiskStocks?: boolean;
+  forceLocalFallback?: boolean;
+};
+export type RadarSandboxRecordDto = {
+  id: number;
+  createdTradeDate: string;
+  createdAt: string;
+  inputText: string;
+  inputPreview: string;
+  onlyAllowedBoards: boolean;
+  foldRiskStocks: boolean;
+  llmUsed: boolean;
+  llmDegraded: boolean;
+  zhTitle: string;
+  plainEssence: string;
+  benefitChain: RadarChainItemDto[];
+  pressureChain: RadarChainItemDto[];
+  anchoredSectors: string[];
+  crowdingStage: "LURKING" | "MAIN_DIVERGENCE" | "OVERHEATED" | "NEW_CONCEPT";
+  crowdingLabel: string;
+  benchmarkLeaders: RadarStockCardDto[];
+  coreCandidates: RadarStockCardDto[];
+  riskFoldedCandidates: RadarStockCardDto[];
+  riskFoldedCount: number;
+  top3Stocks: string[];
+  ret1dSector?: string | null;
+  ret1dTop3?: string | null;
+  ret3dSector?: string | null;
+  ret3dTop3?: string | null;
+  ret5dSector?: string | null;
+  ret5dTop3?: string | null;
+  ret10dSector?: string | null;
+  ret10dTop3?: string | null;
+};
+export type RadarSandboxDetailApiResponse = {
+  code: "OK";
+  message: string;
+  requestId: string;
+  data: RadarSandboxRecordDto;
+};
+export type RadarSandboxPageApiResponse = {
+  code: "OK";
+  message: string;
+  requestId: string;
+  data: {
+    items: RadarSandboxRecordDto[];
+    total: number;
+    page: number;
+    pageSize: number;
+  };
+};
+export type RadarQuickAddWatchlistRequest = {
+  code: string;
+  runKronosNow?: boolean;
+  confirmUnallowedBoard?: boolean;
+};
+export type RadarKronosTaskResultDto = {
+  code: string;
+  name: string;
+  asOfDate?: string | null;
+  latestClose?: string | null;
+  buyLow?: string | null;
+  buyHigh?: string | null;
+  stopLossPrice?: string | null;
+  targetPrice?: string | null;
+  rrRatio?: string | null;
+  kronosStatus: "OK" | "UNAVAILABLE" | "SKIPPED";
+  deviceUsed: string;
+  inferenceMs?: number | null;
+  points: KronosPointDto[];
+};
+export type RadarQuickAddWatchlistApiResponse = {
+  code: "OK";
+  message: string;
+  requestId: string;
+  data: {
+    code: string;
+    name: string;
+    board: BoardCode;
+    boardAllowed: boolean;
+    added: boolean;
+    alreadyExists: boolean;
+    requiresBoardConfirm: boolean;
+    hint: string;
+    taskId?: string | null;
+    taskStatus?: string | null;
+    immediateResult?: RadarKronosTaskResultDto | null;
+  };
+};
+export type RadarKronosTaskApiResponse = {
+  code: "OK";
+  message: string;
+  requestId: string;
+  data: {
+    taskId: string;
+    code: string;
+    status: "PENDING" | "RUNNING" | "SUCCESS" | "FAILED";
+    result?: RadarKronosTaskResultDto | null;
+    errorMessage?: string | null;
+    createdAt: string;
+    finishedAt?: string | null;
+  };
+};
+export type RadarStockCheckupDto = {
+  code: string;
+  name: string;
+  sectors: string[];
+  sectorCrowding?: RadarSectorCrowdingDto | null;
+  upstreamCommodities: RadarCommoditySignalDto[];
+  usTechMappings: RadarUsTechBenchmarkDto[];
+  checkupItems: RadarBadgeDto[];
+  badges: RadarBadgeDto[];
+  recentEvents: RadarEventSummaryDto[];
+  calendarSourceOk: boolean;
+  calendarNote?: string | null;
+};
+export type RadarStockCheckupApiResponse = {
+  code: "OK";
+  message: string;
+  requestId: string;
+  data: RadarStockCheckupDto;
+};
+export type RadarRssSourceDto = {
+  id: number;
+  name: string;
+  url: string;
+  category: string;
+  isPreset: boolean;
+  enabled: boolean;
+  consecutiveFailures: number;
+  lastOkAt?: string | null;
+  lastErrorAt?: string | null;
+  lastErrorMsg?: string | null;
+};
+export type RadarRssCreateRequest = {
+  name: string;
+  url: string;
+  category?: string;
+  enabled?: boolean;
+};
+export type RadarRssUpdateRequest = {
+  name?: string;
+  url?: string;
+  category?: string;
+  enabled?: boolean;
+};
+export type RadarRssItemApiResponse = {
+  code: "OK";
+  message: string;
+  requestId: string;
+  data: RadarRssSourceDto;
+};
+export type RadarSettingsDto = {
+  yahooEnabled: boolean;
+  secEnabled: boolean;
+  secUserAgent: string;
+  rssEnabled: boolean;
+  akshareEnabled: boolean;
+  usTechSymbols: string[];
+  premarketBatchTime: string;
+  postmarketBatchTime: string;
+  intradayIntervalMin: number;
+  sTierPushEnabled: boolean;
+  sTierDailyLimit: number;
+  commodity1dPctThreshold: string;
+  commodity5dPctThreshold: string;
+  receipt5dDropThreshold: string;
+  crowdingOverheatPct: number;
+  crowdingWindowDays: 120 | 250;
+  highPos10dPct: number;
+  highPos20dPct: number;
+  unlockRatioThresholdPct: string;
+  earningsBlindboxDays: number;
+  rssSources: RadarRssSourceDto[];
+  sourceHealth: RadarSourceHealthDto[];
+};
+export type RadarSettingsUpdateRequest = {
+  yahooEnabled?: boolean;
+  secEnabled?: boolean;
+  secUserAgent?: string;
+  rssEnabled?: boolean;
+  akshareEnabled?: boolean;
+  usTechSymbols?: string[];
+  premarketBatchTime?: string;
+  postmarketBatchTime?: string;
+  intradayIntervalMin?: number;
+  sTierPushEnabled?: boolean;
+  sTierDailyLimit?: number;
+  commodity1dPctThreshold?: string;
+  commodity5dPctThreshold?: string;
+  receipt5dDropThreshold?: string;
+  crowdingOverheatPct?: number;
+  crowdingWindowDays?: 120 | 250;
+  highPos10dPct?: number;
+  highPos20dPct?: number;
+  unlockRatioThresholdPct?: string;
+  earningsBlindboxDays?: number;
+};
+export type RadarSettingsApiResponse = {
+  code: "OK";
+  message: string;
+  requestId: string;
+  data: RadarSettingsDto;
+};
+export type RadarSourceTestRequest = {
+  source: "YAHOO" | "SEC_EDGAR" | "RSS" | "THS_FUTURES" | "AKSHARE";
+  rssId?: number | null;
+  secUserAgent?: string | null;
+};
+export type RadarSourceTestApiResponse = {
+  code: "OK";
+  message: string;
+  requestId: string;
+  data: {
+    ok: boolean;
+    latencyMs: number;
+    message: string;
+    sampleCount: number;
+  };
+};
 export interface Operations {
   getHealth: { params: {}; result: HealthApiResponse["data"] };
   getDashboard: { params: {}; result: DashboardApiResponse["data"] };
@@ -903,6 +1387,7 @@ export interface Operations {
       levels?: string;
       signalTypes?: string;
       pushStatuses?: string;
+      queueTypes?: string;
       page?: number;
       pageSize?: 50 | 200;
     };
@@ -916,6 +1401,7 @@ export interface Operations {
       levels?: string;
       signalTypes?: string;
       pushStatuses?: string;
+      queueTypes?: string;
     };
     result: Blob;
   };
@@ -1025,6 +1511,136 @@ export interface Operations {
     params: { days?: number };
     result: SystemJobsApiResponse["data"];
   };
+  getRadarOverview: { params: {}; result: RadarOverviewApiResponse["data"] };
+  triggerRadarRun: {
+    params: { body?: RadarRunTriggerRequest };
+    result: RadarRunApiResponse["data"];
+  };
+  getLatestRadarRun: {
+    params: {};
+    result: RadarRunNullableApiResponse["data"];
+  };
+  listRadarCommodities: {
+    params: {
+      keyword?: string;
+      resonanceLevels?: string;
+      marketSources?: string;
+      holdingOnly?: boolean;
+      page?: number;
+      pageSize?: 50 | 200;
+    };
+    result: RadarCommodityPageApiResponse["data"];
+  };
+  exportRadarCommodities: {
+    params: {
+      keyword?: string;
+      resonanceLevels?: string;
+      marketSources?: string;
+      holdingOnly?: boolean;
+    };
+    result: Blob;
+  };
+  listRadarSectorCrowding: {
+    params: { tradeDate?: string; windowDays?: 120 | 250 };
+    result: RadarSectorCrowdingListApiResponse["data"];
+  };
+  listRadarEvents: {
+    params: {
+      startDate?: string;
+      endDate?: string;
+      keyword?: string;
+      tiers?: string;
+      sourceTypes?: string;
+      crowdingStages?: string;
+      sectorName?: string;
+      holdingOnly?: boolean;
+      bookmarkedOnly?: boolean;
+      page?: number;
+      pageSize?: 50 | 200;
+    };
+    result: RadarEventPageApiResponse["data"];
+  };
+  exportRadarEvents: {
+    params: {
+      startDate?: string;
+      endDate?: string;
+      keyword?: string;
+      tiers?: string;
+      sourceTypes?: string;
+      crowdingStages?: string;
+      sectorName?: string;
+      holdingOnly?: boolean;
+    };
+    result: Blob;
+  };
+  getRadarEventDetail: {
+    params: { eventId: number; hideUnallowedBoards?: boolean };
+    result: RadarEventDetailApiResponse["data"];
+  };
+  toggleRadarEventBookmark: {
+    params: { eventId: number; body: { bookmarked: boolean } };
+    result: RadarEventDetailApiResponse["data"];
+  };
+  analyzeRadarSandbox: {
+    params: { body: RadarSandboxAnalyzeRequest };
+    result: RadarSandboxDetailApiResponse["data"];
+  };
+  listRadarSandboxHistory: {
+    params: {
+      startDate?: string;
+      endDate?: string;
+      keyword?: string;
+      page?: number;
+      pageSize?: 50 | 200;
+    };
+    result: RadarSandboxPageApiResponse["data"];
+  };
+  exportRadarSandboxHistory: {
+    params: { startDate?: string; endDate?: string; keyword?: string };
+    result: Blob;
+  };
+  getRadarSandboxDetail: {
+    params: { runId: number };
+    result: RadarSandboxDetailApiResponse["data"];
+  };
+  deleteRadarSandboxRun: {
+    params: { runId: number };
+    result: EmptyOkResponse["data"];
+  };
+  quickAddWatchlistFromRadar: {
+    params: { body: RadarQuickAddWatchlistRequest };
+    result: RadarQuickAddWatchlistApiResponse["data"];
+  };
+  getRadarKronosTask: {
+    params: { taskId: string };
+    result: RadarKronosTaskApiResponse["data"];
+  };
+  getStockRadarCheckup: {
+    params: { code: string };
+    result: RadarStockCheckupApiResponse["data"];
+  };
+  getRadarSettings: { params: {}; result: RadarSettingsApiResponse["data"] };
+  updateRadarSettings: {
+    params: { body: RadarSettingsUpdateRequest };
+    result: RadarSettingsApiResponse["data"];
+  };
+  resetRadarSettings: { params: {}; result: RadarSettingsApiResponse["data"] };
+  testRadarSource: {
+    params: { body: RadarSourceTestRequest };
+    result: RadarSourceTestApiResponse["data"];
+  };
+  createRadarRssSource: {
+    params: { body: RadarRssCreateRequest };
+    result: RadarRssItemApiResponse["data"];
+  };
+  updateRadarRssSource: {
+    params: { rssId: number; body: RadarRssUpdateRequest };
+    result: RadarRssItemApiResponse["data"];
+  };
+  deleteRadarRssSource: {
+    params: { rssId: number };
+    result: EmptyOkResponse["data"];
+  };
 }
 export const routes = {
   getHealth: ["GET", "/health"],
@@ -1075,4 +1691,29 @@ export const routes = {
   checkNasPath: ["POST", "/settings/check-nas-path"],
   triggerBackupNow: ["POST", "/system/backups/trigger"],
   listSystemJobs: ["GET", "/system/jobs"],
+  getRadarOverview: ["GET", "/radar/overview"],
+  triggerRadarRun: ["POST", "/radar/runs/trigger"],
+  getLatestRadarRun: ["GET", "/radar/runs/latest"],
+  listRadarCommodities: ["GET", "/radar/commodities"],
+  exportRadarCommodities: ["GET", "/radar/commodities/export"],
+  listRadarSectorCrowding: ["GET", "/radar/sectors/crowding"],
+  listRadarEvents: ["GET", "/radar/events"],
+  exportRadarEvents: ["GET", "/radar/events/export"],
+  getRadarEventDetail: ["GET", "/radar/events/{eventId}"],
+  toggleRadarEventBookmark: ["PUT", "/radar/events/{eventId}/bookmark"],
+  analyzeRadarSandbox: ["POST", "/radar/sandbox/analyze"],
+  listRadarSandboxHistory: ["GET", "/radar/sandbox/history"],
+  exportRadarSandboxHistory: ["GET", "/radar/sandbox/history/export"],
+  getRadarSandboxDetail: ["GET", "/radar/sandbox/history/{runId}"],
+  deleteRadarSandboxRun: ["DELETE", "/radar/sandbox/history/{runId}"],
+  quickAddWatchlistFromRadar: ["POST", "/radar/watchlist/quick-add"],
+  getRadarKronosTask: ["GET", "/radar/kronos-tasks/{taskId}"],
+  getStockRadarCheckup: ["GET", "/radar/stocks/{code}/checkup"],
+  getRadarSettings: ["GET", "/radar/settings"],
+  updateRadarSettings: ["PUT", "/radar/settings"],
+  resetRadarSettings: ["POST", "/radar/settings/reset-defaults"],
+  testRadarSource: ["POST", "/radar/settings/test-source"],
+  createRadarRssSource: ["POST", "/radar/rss"],
+  updateRadarRssSource: ["PUT", "/radar/rss/{rssId}"],
+  deleteRadarRssSource: ["DELETE", "/radar/rss/{rssId}"],
 } as const;

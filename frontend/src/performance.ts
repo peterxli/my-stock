@@ -3,6 +3,8 @@ import type {
   BacktestRunDto,
   BacktestCreateRequest,
 } from "./contract";
+import { echartsThemeColors } from "./theme";
+
 export function periodError(v: BacktestCreateRequest) {
   const days = (Date.parse(v.endDate) - Date.parse(v.startDate)) / 86400000 + 1;
   if (!(days > 0)) return "请选择有效的起止日期";
@@ -10,6 +12,7 @@ export function periodError(v: BacktestCreateRequest) {
     ? "含 Kronos AI 回测最多 95 个自然日（含首尾）"
     : "";
 }
+
 export function monthsAgo(today: string, count: number) {
   const d = new Date(today),
     day = d.getUTCDate();
@@ -19,13 +22,16 @@ export function monthsAgo(today: string, count: number) {
   d.setUTCDate(Math.min(day, last.getUTCDate()));
   return d.toISOString().slice(0, 10);
 }
+
 export type PerformanceData = PaperOverviewDto | BacktestRunDto;
+
 export function performanceOptions(data: PerformanceData, dark: boolean) {
   const paper = "navCurve" in data;
   const points = paper ? data.navCurve : data.equityCurve;
   const dates = points.map((p) => p.date);
-  const text = dark ? "#bbc9de" : "#536581",
-    line = dark ? "#334155" : "#e6ebf3";
+  const c = echartsThemeColors(dark);
+  const text = c.text,
+    line = c.grid;
   const rows = paper
     ? [
         { name: "模拟仓", values: data.navCurve.map((p) => p.paperReturnPct) },
@@ -43,17 +49,20 @@ export function performanceOptions(data: PerformanceData, dark: boolean) {
   const axis = paper ? [0] : [0, 1];
   return {
     animation: false,
-    color: dark
-      ? ["#91baff", "#ffb053", "#bb99ff"]
-      : ["#215bd5", "#bf5900", "#7952cc"],
+    color: [c.primary, c.up, c.accent],
     legend: { top: 0, textStyle: { color: text }, itemWidth: 16 },
     tooltip: {
       trigger: "axis",
       triggerOn: "mousemove|click",
       confine: true,
       renderMode: "richText",
-      backgroundColor: dark ? "#141f31" : "#fff",
-      textStyle: { color: text },
+      backgroundColor: c.tooltipBg,
+      borderColor: c.tooltipBorder,
+      textStyle: { color: c.ink },
+      axisPointer: {
+        type: "cross",
+        lineStyle: { color: text, type: "dashed" },
+      },
       formatter: (params: { dataIndex: number }[]) => {
         const i = params[0]?.dataIndex;
         return [
@@ -72,8 +81,8 @@ export function performanceOptions(data: PerformanceData, dark: boolean) {
     },
     axisPointer: { link: [{ xAxisIndex: "all" }] },
     grid: axis.map((i) => ({
-      left: 4,
-      right: 9,
+      left: 6,
+      right: 12,
       containLabel: true,
       top: i ? "69%" : 48,
       bottom: i || paper ? 8 : "37%",
@@ -110,6 +119,7 @@ export function performanceOptions(data: PerformanceData, dark: boolean) {
         showSymbol: dates.length === 1,
         xAxisIndex: idx,
         yAxisIndex: idx,
+        lineStyle: { width: 2 },
         areaStyle: idx ? { opacity: 0.22 } : undefined,
       };
     }),

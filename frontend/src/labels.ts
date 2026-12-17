@@ -26,6 +26,14 @@ export const pushes = {
   FAILED: "推送失败",
   SKIPPED_NO_WEBHOOK: "未配置机器人",
 };
+export const queues = {
+  PORTFOLIO: "实盘持仓",
+  WATCHLIST: "观察池",
+  MARKET: "大盘",
+  BRIEF: "定时简报",
+  SYSTEM: "系统",
+  RADAR: "产业雷达",
+};
 export const signals = {
   STOP_LOSS: "铁律止损",
   NEGATIVE_NEWS: "突发利空",
@@ -44,6 +52,20 @@ export const signals = {
   OPS_NAS: "备份异常",
   OPS_QUOTE_OUTAGE: "实时行情暂断",
   OPS_NAS_FAILED: "备份异常",
+  // V2.0 Industry Catalyst Radar Alert Signal Types
+  RADAR_S_TIER: "产业雷达 S 级催化",
+  RADAR_S_EVENT: "产业雷达 S 级催化",
+  RADAR_COMMODITY_SURGE: "上游商品涨价强共振",
+  RADAR_COMMODITY_DROP: "上游商品大跌警示",
+  RADAR_COMMODITY_RESONANCE: "商品涨价去库共振",
+  RADAR_OVERHEATED: "板块极度拥挤过热预警",
+  RADAR_SECTOR_OVERHEATED: "板块极度拥挤过热预警",
+  RADAR_UNLOCK_WARN: "持仓限售股解禁暗雷",
+  RADAR_REDUCTION_WARN: "持仓大股东减持暗雷",
+  RADAR_EARNINGS_BLINDBOX: "持仓临近财报盲盒",
+  RADAR_HOLDING_RISK: "持仓暗雷预警",
+  RADAR_HOLDING_ALERT: "持仓行业风向提醒",
+  RADAR_BUYBACK: "持仓回购增持利好",
 };
 export const board = {
   MAIN: "沪深主板",
@@ -51,6 +73,83 @@ export const board = {
   STAR: "科创板",
   BSE: "北交所",
 };
+export const macroRegimes = {
+  TAILWIND: "外围顺风",
+  NEUTRAL: "外围中性",
+  HEADWIND: "外围逆风",
+};
+export const cnhDirections = {
+  APPRECIATION: "人民币升值利好",
+  DEPRECIATION: "人民币贬值承压",
+  FLAT: "人民币汇率平稳",
+  UNKNOWN: "暂缺",
+};
+export const crowdingStages = {
+  LURKING: "萌芽潜伏期",
+  MAIN_DIVERGENCE: "主升分歧期",
+  OVERHEATED: "极度拥挤过热预警·只卖不买",
+  NEW_CONCEPT: "新概念·暂无历史分位",
+};
+export const resonanceLevels = {
+  STRONG_RESONANCE: "强共振",
+  PRICE_WATCH: "涨价关注",
+  DESTOCK_LURK: "去库潜伏",
+  NORMAL: "常规平稳",
+  DROP_WARN: "跌价警示",
+};
+export const commoditySources = {
+  YAHOO_GLOBAL: "外盘全球",
+  THS_FUTURES: "国内期货主连",
+  AKSHARE_SPOT: "细分现货",
+};
+export const basisStatuses = {
+  PREMIUM: "现货升水",
+  DISCOUNT: "现货贴水",
+  FLAT: "平水",
+  UNKNOWN: "暂缺",
+};
+export const eventTiers = {
+  S: "S 级重磅",
+  A: "A 级重点",
+  B: "B 级关注",
+};
+export const eventSources = {
+  THS_FLASH: "同花顺快讯",
+  THS_TOPIC: "同花顺热门专题",
+  THS_ANOMALY: "同花顺异动解读",
+  SEC_8K: "SEC 8-K 公告",
+  GLOBAL_RSS: "全球财经 RSS",
+  COMMODITY: "商品涨价链",
+};
+export const positionStages = {
+  LOW_LURK: "低位潜伏",
+  MILD_START: "温和启动",
+  HIGH_SPECULATION: "高位爆炒·防利好兑现",
+  UNKNOWN: "暂缺",
+};
+export const radarSourceKeys = {
+  YAHOO: "Yahoo 全球行情",
+  SEC_EDGAR: "SEC EDGAR 公告",
+  RSS: "全球财经 RSS",
+  THS_FUTURES: "同花顺期货公开源",
+  AKSHARE: "AKShare 现货与日历",
+};
+export const radarRunModes = {
+  PREMARKET: "盘前全球映射",
+  POSTMARKET: "盘后深度风口",
+  INTRADAY: "盘中轻巡检",
+  FULL: "全量雷达扫描",
+};
+export const radarPushStatuses: Record<string, string> = {
+  ...pushes,
+  NOT_PUSHED: "仅网页记录",
+  WEB_ONLY: "仅网页展示",
+  DAILY_LIMIT_REACHED: "已达每日上限不推送",
+  SKIPPED_LIMIT: "已达每日上限不推送",
+  OVERHEATED_SKIP: "板块过热不推送",
+  PENDING: "待处理",
+};
+
 export const labels: Record<string, string> = {
   ...signals,
   ...levels,
@@ -59,6 +158,19 @@ export const labels: Record<string, string> = {
   ...board,
   ...sources,
   ...pushes,
+  ...queues,
+  ...cnhDirections,
+  ...crowdingStages,
+  ...resonanceLevels,
+  ...commoditySources,
+  ...basisStatuses,
+  ...eventTiers,
+  ...eventSources,
+  ...positionStages,
+  ...radarSourceKeys,
+  ...radarRunModes,
+  TAILWIND: "外围顺风",
+  HEADWIND: "外围逆风",
   FAILED: "失败",
   PRIMARY_THS: "主源：同花顺",
   FALLBACK_AKSHARE: "已切换备源行情 · 备源：东财/AKShare",
@@ -77,6 +189,7 @@ export const labels: Record<string, string> = {
   UP: "正常",
   DOWN: "离线",
   DEGRADED: "降级",
+  PAUSED: "已暂停",
   mps: "MPS 加速已启用",
   cpu: "CPU 降级",
   OK: "正常",
@@ -104,9 +217,13 @@ export const labels: Record<string, string> = {
   POSITIVE: "利好",
   NEGATIVE: "利空",
   NEUTRAL: "中性",
+  WARNING: "注意",
+  DANGER: "警示",
+  INFO: "提示",
   PORTFOLIO: "实盘持仓",
   MARKET: "大盘",
   BRIEF: "定时简报",
+  RADAR: "产业雷达",
   INTRADAY_LIVE: "盘中实时",
   EOD_BACKFILL: "盘后补录",
   LIMIT_DOWN_NEXT_OPEN: "跌停顺延",
@@ -121,29 +238,106 @@ export const labels: Record<string, string> = {
   OPS_QUOTES: "行情中断",
   OPS_JOB_FAILED: "任务失败",
   OPS_NAS_BACKUP_FAILED: "网络备份失败",
+  NOT_PUSHED: "仅网页记录",
+  WEB_ONLY: "仅网页展示",
+  DAILY_LIMIT_REACHED: "已达每日上限不推送",
+  SKIPPED_LIMIT: "已达每日上限不推送",
+  OVERHEATED_SKIP: "板块过热不推送",
 };
+
 export function cn(k: string = ""): string {
-  return Object.hasOwn(labels, k)
-    ? labels[k]
-    : k.startsWith("OPS_")
-      ? "运维提醒"
-      : k.startsWith("BRIEF_")
-        ? "定时简报"
-        : "其他";
+  if (Object.hasOwn(labels, k)) return labels[k];
+  if (k.startsWith("RADAR_")) return "产业雷达提醒";
+  if (k.startsWith("OPS_")) return "运维提醒";
+  if (k.startsWith("BRIEF_")) return "定时简报";
+  return "其他";
 }
+
+export function queueLabel(k: string): string {
+  if (k === "WATCHLIST") return "观察池";
+  if (k === "SYSTEM") return "系统";
+  if (Object.hasOwn(queues, k)) return queues[k as keyof typeof queues];
+  return cn(k);
+}
+
+export function macroRegimeLabel(regime?: string | null): string {
+  if (regime && Object.hasOwn(macroRegimes, regime))
+    return macroRegimes[regime as keyof typeof macroRegimes];
+  return "外围中性";
+}
+
+export function radarPushLabel(status?: string | null): string {
+  if (!status) return "仅网页记录";
+  if (Object.hasOwn(radarPushStatuses, status))
+    return radarPushStatuses[status];
+  return /[\u4e00-\u9fa5]/.test(status) ? status : cn(status);
+}
+
 export const tone = (x: unknown) =>
   Number(x) > 0 ? "up" : Number(x) < 0 ? "down" : "muted";
+
 export const signed = (x: unknown, unit = "") =>
-  x == null ? "—" : (Number(x) > 0 ? "+" : "") + x + unit;
+  x == null || x === "" ? "—" : (Number(x) > 0 ? "+" : "") + x + unit;
+
 const formatter = new Intl.DateTimeFormat("sv-SE", {
   timeZone: "Asia/Shanghai",
   dateStyle: "short",
   timeStyle: "medium",
 });
+
 export function timestamp(raw: string) {
   const iso = raw.replace(" ", "T");
   const instant = new Date(
     /(Z|[+-]\d{2}:?\d{2})$/i.test(iso) ? iso : iso + "+08:00",
   );
   return Number.isNaN(+instant) ? "—" : formatter.format(instant);
+}
+
+export function badgeTagType(
+  toneValue?: string,
+): "success" | "warning" | "error" | "info" | "default" {
+  switch (toneValue) {
+    case "POSITIVE":
+      return "success";
+    case "WARNING":
+      return "warning";
+    case "DANGER":
+      return "error";
+    case "INFO":
+      return "info";
+    default:
+      return "default";
+  }
+}
+
+export function crowdingTagType(
+  stage?: string,
+): "success" | "warning" | "error" | "info" | "default" {
+  switch (stage) {
+    case "LURKING":
+      return "success";
+    case "MAIN_DIVERGENCE":
+      return "warning";
+    case "OVERHEATED":
+      return "error";
+    default:
+      return "default";
+  }
+}
+
+export function resonanceTagType(
+  level?: string,
+): "success" | "warning" | "error" | "info" | "default" {
+  switch (level) {
+    case "STRONG_RESONANCE":
+      return "error";
+    case "PRICE_WATCH":
+      return "warning";
+    case "DESTOCK_LURK":
+      return "success";
+    case "DROP_WARN":
+      return "info";
+    default:
+      return "default";
+  }
 }

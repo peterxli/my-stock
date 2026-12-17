@@ -1,33 +1,68 @@
 <script setup lang="ts">
+import { NTag } from "naive-ui";
+import { Activity, Clock, Database, Sparkles } from "@lucide/vue";
 import type { SentinelStatusDto } from "./contract";
 import { cn } from "./labels";
+
 defineProps<{ s: SentinelStatusDto }>();
 </script>
+
 <template>
   <div class="row">
-    <b>{{ s.isPaused ? "巡检已暂停" : s.statusText || cn(s.marketPhase) }}</b>
-    <small v-if="s.marketPhase === 'TRADING' && s.lastPollAt"
-      >上次更新 {{ s.lastPollAt.slice(11, 19) }}</small
+    <NTag
+      size="small"
+      round
+      :bordered="false"
+      :type="s.isPaused ? 'warning' : s.marketPhase === 'TRADING' ? 'success' : 'info'"
     >
-    <small v-else-if="s.nextSessionAt">下次启动 {{ s.nextSessionAt }}</small>
+      <template #icon><Activity :size="13" /></template>
+      {{ s.isPaused ? "巡检已暂停" : s.statusText || cn(s.marketPhase) }}
+    </NTag>
+
     <span
-      class="tag"
-      :class="
-        s.quoteSourceState === 'PRIMARY_THS'
-          ? 'GREEN'
-          : s.quoteSourceState === 'BOTH_DOWN'
-            ? 'RED'
-            : 'YELLOW'
-      "
-      >{{ cn(s.quoteSourceState) }}</span
+      v-if="s.marketPhase === 'TRADING' && s.lastPollAt"
+      class="muted-text inline-flex items-center gap-1 num"
     >
-    <span class="tag" :class="{ YELLOW: s.llmStatus !== 'OK' }"
-      >大模型 ·
+      <Clock :size="13" />
+      上次更新 {{ s.lastPollAt.slice(11, 19) }}
+    </span>
+    <span
+      v-else-if="s.nextSessionAt"
+      class="muted-text inline-flex items-center gap-1 num"
+    >
+      <Clock :size="13" />
+      下次启动 {{ s.nextSessionAt }}
+    </span>
+
+    <NTag
+      size="small"
+      round
+      :bordered="false"
+      :type="
+        s.quoteSourceState === 'PRIMARY_THS'
+          ? 'success'
+          : s.quoteSourceState === 'BOTH_DOWN'
+            ? 'error'
+            : 'warning'
+      "
+    >
+      <template #icon><Database :size="13" /></template>
+      {{ cn(s.quoteSourceState) }}
+    </NTag>
+
+    <NTag
+      size="small"
+      round
+      :bordered="false"
+      :type="s.llmStatus === 'OK' ? 'info' : 'warning'"
+    >
+      <template #icon><Sparkles :size="13" /></template>
+      大模型 ·
       {{
         s.llmStatus === "UNCONFIGURED"
           ? "未配置，已降级规则模板"
           : cn(s.llmStatus)
-      }}</span
-    >
+      }}
+    </NTag>
   </div>
 </template>

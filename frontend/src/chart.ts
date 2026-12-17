@@ -1,11 +1,14 @@
 import type { StockDetailDto } from "./contract";
+import { echartsThemeColors } from "./theme";
+
 export function options(s: StockDetailDto, dark: boolean) {
   const { bars: b, kronosPoints: p } = s;
-  const gridColor = dark ? "#334155" : "#e6ebf3",
-    text = dark ? "#bbc9de" : "#536581",
-    accent = dark ? "#87b6ff" : "#235bd6",
-    up = dark ? "#ff727c" : "#d52a40",
-    down = dark ? "#34d3a0" : "#008458";
+  const c = echartsThemeColors(dark);
+  const gridColor = c.grid,
+    text = c.text,
+    accent = c.primary,
+    up = c.up,
+    down = c.down;
   const dates = [...b, ...p].map((x) => x.date);
   const future = (path: number[], anchor = b.at(-1)?.close) => [
     ...Array(Math.max(0, b.length - 1)).fill(null),
@@ -14,7 +17,7 @@ export function options(s: StockDetailDto, dark: boolean) {
   ];
   const priceLines = [
     { v: s.stopLossPrice, color: up, name: "止损" },
-    { v: s.targetPrice, color: "#e88319", name: "目标" },
+    { v: s.targetPrice, color: c.warn, name: "目标" },
   ].filter((x) => x.v);
   const series = [
     {
@@ -33,7 +36,11 @@ export function options(s: StockDetailDto, dark: boolean) {
       },
       markArea: {
         silent: true,
-        itemStyle: { color: "rgba(32,181,130,.13)" },
+        itemStyle: {
+          color: dark
+            ? "rgba(20, 184, 166, 0.14)"
+            : "rgba(15, 118, 110, 0.12)",
+        },
         data:
           s.buyLow && s.buyHigh
             ? [[{ yAxis: +s.buyLow }, { yAxis: +s.buyHigh }]]
@@ -42,11 +49,15 @@ export function options(s: StockDetailDto, dark: boolean) {
       markLine: {
         symbol: "none",
         silent: true,
-        label: { position: "insideEndTop", formatter: "{b} {c}" },
+        label: {
+          position: "insideEndTop",
+          formatter: "{b} {c}",
+          color: c.ink,
+        },
         data: priceLines.map((x) => ({
           name: x.name,
           yAxis: Number(x.v),
-          lineStyle: { color: x.color, type: "dashed" },
+          lineStyle: { color: x.color, type: "dashed", width: 1.5 },
         })),
       },
     },
@@ -55,14 +66,15 @@ export function options(s: StockDetailDto, dark: boolean) {
       type: "line",
       showSymbol: false,
       lineStyle: { width: 1.2 },
-      color: ["#d99123", "#9770e1", "#28a5bd", "#bc669e"][i],
+      color: c.ma[i],
       data: b.map(
         (x, j) =>
           x[`ma${n}`] ??
           (j + 1 < n
             ? null
             : +(
-                b.slice(j + 1 - n, j + 1).reduce((a, c) => a + c.close, 0) / n
+                b.slice(j + 1 - n, j + 1).reduce((a, cur) => a + cur.close, 0) /
+                n
               ).toFixed(3)),
       ),
     })),
@@ -120,6 +132,14 @@ export function options(s: StockDetailDto, dark: boolean) {
       trigger: "axis",
       confine: true,
       renderMode: "richText",
+      backgroundColor: c.tooltipBg,
+      borderColor: c.tooltipBorder,
+      textStyle: { color: c.ink },
+      axisPointer: {
+        type: "cross",
+        lineStyle: { color: text, type: "dashed" },
+        crossStyle: { color: text },
+      },
       formatter: (a: { dataIndex: number }[]) => {
         const i = a[0]?.dataIndex,
           x = b[i],
@@ -143,19 +163,20 @@ export function options(s: StockDetailDto, dark: boolean) {
     },
     axisPointer: { link: [{ xAxisIndex: "all" }] },
     grid: [
-      { top: 40, bottom: 112, left: 48, right: 14 },
-      { height: 58, bottom: 32, left: 48, right: 14 },
+      { top: 40, bottom: 112, left: 52, right: 14 },
+      { height: 58, bottom: 32, left: 52, right: 14 },
     ],
     legend: {
       data: series.slice(1, 5).map((x) => x.name),
       textStyle: { color: text },
       itemWidth: 12,
-      itemGap: 6,
+      itemGap: 8,
     },
     xAxis: [0, 1].map((gridIndex) => ({
       gridIndex,
       type: "category",
       data: dates,
+      axisLine: { lineStyle: { color: gridColor } },
       axisLabel: {
         show: !!gridIndex,
         hideOverlap: true,

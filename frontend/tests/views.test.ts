@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { createApp, h, type Component, type App } from "vue";
+import { createApp, defineComponent, h, type Component, type App } from "vue";
 import { createPinia } from "pinia";
 import { vi, it, expect, afterEach, beforeEach } from "vitest";
 import Portfolio from "../src/Portfolio.vue";
@@ -14,9 +14,11 @@ import Settings from "../src/Settings.vue";
 import Watch from "../src/Watch.vue";
 import { useDesk } from "../src/api";
 import { webhookError } from "../src/rules";
+
 let app: App;
 const root = document.body.appendChild(document.createElement("div"));
-const flush = () => new Promise((resolve) => setTimeout(resolve, 10));
+const flush = () => new Promise((resolve) => setTimeout(resolve, 20));
+
 const dashboard = {
   temperature: null,
   candidateEmptyReason: "NOT_RUN_YET",
@@ -28,12 +30,38 @@ const dashboard = {
     marketPhase: "TRADING",
   },
 };
+
+function setInput(input: HTMLInputElement, value: string) {
+  input.value = value;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+async function selectNaiveOption(
+  container: ParentNode,
+  ariaLabel: string,
+  optionText: string,
+) {
+  const trigger = container.querySelector<HTMLElement>(
+    `[aria-label="${ariaLabel}"] .n-base-selection`,
+  );
+  expect(trigger, `NSelect "${ariaLabel}" not found`).toBeTruthy();
+  trigger!.click();
+  await flush();
+  const options = [
+    ...document.body.querySelectorAll<HTMLElement>(".n-base-select-option"),
+  ];
+  const target = options.find((el) => el.textContent?.includes(optionText));
+  expect(target, `Option "${optionText}" not found`).toBeTruthy();
+  target!.click();
+  await flush();
+}
+
 async function render(
   view: Component,
   data: Record<string, unknown>,
   props = {},
 ) {
-  const fn = vi.fn(async (url: string, opts: RequestInit) =>
+  const fn = vi.fn(async (url: string, _opts: RequestInit) =>
     Response.json({
       code: "OK",
       data: data[url.replace("/api/v1/", "").split("?")[0]] ?? null,
@@ -44,22 +72,58 @@ async function render(
   app
     .provide(routeLocationKey, { params: {} } as RouteLocationNormalizedLoaded)
     .use(createPinia())
-    .component("RouterLink", { template: "<div/>", render: () => h("div") });
+    .component(
+      "RouterLink",
+      defineComponent({
+        props: { to: { type: String, default: "" } },
+        setup(p, { slots }) {
+          return () => h("a", { href: p.to }, slots.default?.());
+        },
+      }),
+    );
   app.mount(root);
   await flush();
   return fn;
 }
+
 beforeEach(() => {
   Object.defineProperty(window, "localStorage", {
     configurable: true,
-    value: { getItem: () => null },
+    value: { getItem: () => null, setItem: () => undefined },
   });
+  Object.defineProperty(window, "matchMedia", {
+    configurable: true,
+    writable: true,
+    value: vi.fn().mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })),
+  });
+  if (!Element.prototype.scrollTo) {
+    Element.prototype.scrollTo = vi.fn();
+  }
+  if (typeof globalThis.ResizeObserver === "undefined") {
+    globalThis.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+  }
 });
+
 afterEach(() => {
-  app.unmount();
+  app?.unmount();
+  document.body.querySelectorAll(".n-modal-container, .v-binder-follower-container").forEach((n) => n.remove());
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
+
 it("温度冷启动", async () => {
   await render(Home, { dashboard });
   expect(root.textContent).toContain("待同步行情 · 暂无大盘温度数据");
@@ -68,13 +132,14 @@ it("温度冷启动", async () => {
     [...root.querySelectorAll("button")].map((b) => b.textContent?.trim()),
   ).toEqual(["立即刷新行情", "手动重跑盘后选股"]);
 });
+
 it("红灯防守默认折叠", async () => {
   await render(Home, {
     dashboard: {
       ...dashboard,
       temperature: { level: "RED", suggestedPosMin: 0, suggestedPosMax: 20 },
       candidateEmptyReason: "MARKET_RED",
-      topCandidates: [{ tier: "TOP_PICK", name: "隐藏候选" }],
+      topCandidates: [{ tier: "TOP_PICK", name: "隐藏候选", id: 1, code: "600001" }],
     },
   });
   expect(root.textContent).toContain(
@@ -86,6 +151,7 @@ it("红灯防守默认折叠", async () => {
   expect(root.textContent).toContain("隐藏候选");
   expect(root.textContent).toContain("红灯防守参考 · 不触发盘中低吸推送");
 });
+
 it("漏斗冷启动", async () => {
   await render(Screener, {
     "screener/runs/latest": null,
@@ -96,8 +162,8 @@ it("漏斗冷启动", async () => {
     "手动重跑盘后选股",
   );
 });
+
 it("弹窗预填计划与可改税费", async () => {
-  HTMLDialogElement.prototype.showModal = vi.fn();
   await render(
     Trade,
     {
@@ -107,6 +173,8 @@ it("弹窗预填计划与可改税费", async () => {
         totalFee: "5.10",
         commission: "5.00",
         transferFee: "0.10",
+        stampDuty: "0.00",
+        grossAmount: "10000.00",
       },
     },
     {
@@ -123,7 +191,9 @@ it("弹窗预填计划与可改税费", async () => {
     },
   );
   await new Promise((r) => setTimeout(r, 250));
-  const inputs = [...root.querySelectorAll<HTMLInputElement>(".numbers input")];
+  const inputs = [
+    ...document.body.querySelectorAll<HTMLInputElement>(".numbers input"),
+  ];
   expect(inputs.map((x) => x.value)).toEqual([
     "10.00",
     "1000",
@@ -132,11 +202,11 @@ it("弹窗预填计划与可改税费", async () => {
     "9.30",
     "11.60",
   ]);
-  inputs[3].value = "6.10";
-  inputs[3].dispatchEvent(new Event("input"));
+  setInput(inputs[3], "6.10");
   await flush();
   expect(inputs[3].value).toBe("6.10");
 });
+
 const settings = {
   thsApiKey: {},
   llmApiKey: {},
@@ -177,6 +247,7 @@ const settings = {
   kronosPredDays: 8,
   backupRetentionDays: 30,
 };
+
 it("清空地址与关闭三份简报同一个 PUT", async () => {
   const fetch = await render(Settings, { settings });
   const clear = [...root.querySelectorAll("button")].find(
@@ -186,7 +257,9 @@ it("清空地址与关闭三份简报同一个 PUT", async () => {
   await flush();
   root.querySelector<HTMLButtonElement>(".save button")!.click();
   await flush();
-  const writes = fetch.mock.calls.filter(([, req]) => req.method === "PUT");
+  const writes = fetch.mock.calls.filter(
+    ([u, req]) => String(u).endsWith("/settings") && req.method === "PUT",
+  );
   expect(writes).toHaveLength(1);
   expect(JSON.parse(String(writes[0][1].body))).toEqual({
     dingtalkWebhookUrl: "",
@@ -195,6 +268,7 @@ it("清空地址与关闭三份简报同一个 PUT", async () => {
     briefPlanEnabled: false,
   });
 });
+
 it("简报启用拦截无效地址", async () => {
   const fetch = await render(Settings, {
     settings: { ...settings, dingtalkWebhookUrl: "" },
@@ -204,8 +278,8 @@ it("简报启用拦截无效地址", async () => {
   expect(root.textContent).toContain(webhookError);
   expect(fetch.mock.calls.some(([, r]) => r.method === "PUT")).toBe(false);
 });
+
 it("拦截超出可卖股数的提交", async () => {
-  HTMLDialogElement.prototype.showModal = vi.fn();
   const position = {
     code: "600001",
     name: "测试标的",
@@ -219,18 +293,20 @@ it("拦截超出可卖股数的提交", async () => {
     { "portfolio/overview": { positions: [position] }, settings: {} },
     { order: { seed: position, side: "SELL" } },
   );
-  const input = root.querySelector<HTMLInputElement>("input[type=number]")!;
-  input.value = "2500";
-  input.dispatchEvent(new Event("input"));
-  root
-    .querySelector("form")!
+  const input = document.body.querySelector<HTMLInputElement>(
+    'input[aria-label="成交股数（股）"]',
+  )!;
+  setInput(input, "2500");
+  document.body
+    .querySelector(".n-modal form")!
     .dispatchEvent(new Event("submit", { cancelable: true }));
   await flush();
-  expect(root.textContent).toContain(
+  expect(document.body.textContent).toContain(
     "当前可卖股数为 2000 股（另有 1000 股受 T+1 限制今日不可卖），请核对卖出股数",
   );
   expect(fetch.mock.calls.some(([url]) => url.endsWith("/trades"))).toBe(false);
 });
+
 it("黄灯及无达标候选", async () => {
   await render(Home, {
     dashboard: {
@@ -244,6 +320,7 @@ it("黄灯及无达标候选", async () => {
   );
   expect(root.textContent).toContain("今日无高胜算机会，建议观望");
 });
+
 it("建议仓位上限缺失时不提示超限", async () => {
   await render(Portfolio, {
     "portfolio/overview": {
@@ -257,6 +334,7 @@ it("建议仓位上限缺失时不提示超限", async () => {
   expect(root.textContent).toContain("5.00% / —");
   expect(root.textContent).not.toContain("仓位已超限");
 });
+
 it("红灯空候选展开", async () => {
   await render(Home, {
     dashboard: {
@@ -269,24 +347,27 @@ it("红灯空候选展开", async () => {
   await flush();
   expect(root.textContent).toContain("红灯防守期已跳过新买点推荐");
 });
+
 it("按设置展示盈亏比并仅统计可见行", async () => {
   await render(Screener, {
     settings: { minRrRatio: "3.25" },
     "screener/candidates": {
       items: [
-        { tier: "TOP_PICK", id: 1 },
-        { tier: "NEAR_MISS", id: 2 },
+        { tier: "TOP_PICK", id: 1, code: "600001", name: "标的A" },
+        { tier: "NEAR_MISS", id: 2, code: "600002", name: "标的B" },
       ],
       total: 51,
+      availableSectors: [],
     },
   });
   expect(root.textContent).toContain("仅看盈亏比 ≥ 3.25");
   expect(root.textContent).toContain("本页共 1 条");
   expect(root.textContent).toContain("检索总数 51");
-  root.querySelector<HTMLInputElement>(".my-3 input")!.click();
+  root.querySelector<HTMLElement>(".near-toggle .n-checkbox")!.click();
   await flush();
   expect(root.textContent).toContain("本页共 2 条");
 });
+
 it.each([
   ["150", "10"],
   ["0", "10"],
@@ -295,7 +376,6 @@ it.each([
   ["100", "0"],
   ["100", "-2"],
 ])("买入 %s 股价格 %s 取消防抖且不请求预览", async (shares, price) => {
-  HTMLDialogElement.prototype.showModal = vi.fn();
   const fetch = await render(
     Trade,
     { "portfolio/overview": { positions: [] }, settings: {} },
@@ -312,16 +392,20 @@ it.each([
       },
     },
   );
-  for (const [selector, value] of [
-    ["input[type=number]", shares],
-    ["input[inputmode=decimal]", price],
-  ]) {
-    const input = root.querySelector<HTMLInputElement>(selector)!;
-    input.value = value;
-    input.dispatchEvent(new Event("input"));
-  }
+  setInput(
+    document.body.querySelector<HTMLInputElement>(
+      'input[aria-label="成交股数（股）"]',
+    )!,
+    shares,
+  );
+  setInput(
+    document.body.querySelector<HTMLInputElement>(
+      'input[aria-label="成交价格（元）"]',
+    )!,
+    price,
+  );
   await new Promise((resolve) => setTimeout(resolve, 240));
-  expect(root.textContent).toContain(
+  expect(document.body.textContent).toContain(
     +price <= 0
       ? "请填写大于 0 的成交价格"
       : "A 股买入股数必须为 100 股的整数倍",
@@ -330,8 +414,8 @@ it.each([
     false,
   );
 });
+
 it("无效股数忽略已在途的旧预览", async () => {
-  HTMLDialogElement.prototype.showModal = vi.fn();
   const fetch = await render(
     Trade,
     { "portfolio/overview": { positions: [] }, settings: {} },
@@ -355,40 +439,54 @@ it("无效股数忽略已在途的旧预览", async () => {
       }),
   );
   await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
-  const input = root.querySelector<HTMLInputElement>("input[type=number]")!;
-  input.value = "150";
-  input.dispatchEvent(new Event("input"));
+  setInput(
+    document.body.querySelector<HTMLInputElement>(
+      'input[aria-label="成交股数（股）"]',
+    )!,
+    "150",
+  );
   finish(Response.json({ code: "OK", data: { grossAmount: "999.99" } }));
   await flush();
-  expect(root.textContent).not.toContain("999.99");
-  expect(root.textContent).toContain("100 股的整数倍");
+  expect(document.body.textContent).not.toContain("999.99");
+  expect(document.body.textContent).toContain("100 股的整数倍");
 });
+
 it("模拟仓二次确认后才提交并刷新", async () => {
   const paper = { positions: [], navCurve: [], totalClosedTrades: 0 };
   const fetch = await render(Portfolio, {
     "portfolio/overview": { positions: [] },
-    "portfolio/trades": { items: [] },
+    "portfolio/trades": { items: [], total: 0 },
     "paper/overview": paper,
     "paper/reset": paper,
     "paper/trades": { items: [], total: 0 },
   });
-  const click = (label: string) =>
-    Array.from(root.querySelectorAll("button"))
-      .find((b) => b.textContent?.trim() === label)!
-      .click();
-  click("10 万系统模拟仓");
+  const tabEl = [...root.querySelectorAll<HTMLElement>(".n-tabs-tab")].find(
+    (el) => el.textContent?.trim() === "10 万系统模拟仓",
+  )!;
+  tabEl.click();
   await flush();
   expect(root.textContent).toContain(
     "10万模拟仓正在等待首个符合低吸与温度计条件的交易信号自动建仓",
   );
-  const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
-  vi.stubGlobal("confirm", confirm);
-  click("重置 10 万模拟仓");
-  expect(confirm).toHaveBeenCalledWith(
+  const clickBtn = (label: string, scope: ParentNode = root) =>
+    Array.from(scope.querySelectorAll<HTMLButtonElement>("button"))
+      .find((b) => b.textContent?.trim() === label)!
+      .click();
+
+  // 打开 NModal 二次确认并点击取消，不应提交 reset
+  clickBtn("重置 10 万模拟仓");
+  await flush();
+  expect(document.body.textContent).toContain(
     "确定重置『10 万系统模拟仓』？清空历史模拟记录后将重新从 100,000 元起跑，不影响你的实盘账本。",
   );
+  clickBtn("取消", document.body);
+  await flush();
   expect(fetch.mock.calls.some(([url]) => url.endsWith("/reset"))).toBe(false);
-  click("重置 10 万模拟仓");
+
+  // 再次打开并确认重置
+  clickBtn("重置 10 万模拟仓");
+  await flush();
+  clickBtn("确认重置", document.body);
   await flush();
   expect(fetch).toHaveBeenCalledWith(
     "/api/v1/paper/reset",
@@ -398,6 +496,7 @@ it("模拟仓二次确认后才提交并刷新", async () => {
     fetch.mock.calls.filter(([url]) => url.includes("/paper/trades")),
   ).toHaveLength(2);
 });
+
 it("回测模式切换、95天拦截、参数类型及完成后加载交割", async () => {
   const { default: Backtest } = await import("../src/Backtest.vue");
   const payload: Record<string, unknown> = {
@@ -412,22 +511,22 @@ it("回测模式切换、95天拦截、参数类型及完成后加载交割", as
     "backtests/9/trades": { items: [], total: 0 },
   };
   const fetch = await render(Backtest, payload);
-  const mode = root.querySelector<HTMLSelectElement>(
-    '[aria-label="回测模式"]',
+  await selectNaiveOption(root, "回测模式", "完整 Kronos AI");
+  const submit = root.querySelector<HTMLButtonElement>(
+    'form button[type="submit"]',
   )!;
-  mode.value = "FULL_KRONOS_AI";
-  mode.dispatchEvent(new Event("change"));
-  await flush();
-  const submit = root.querySelector<HTMLButtonElement>("form button.primary")!;
   expect(submit.disabled).toBe(false);
-  const ranges = root.querySelectorAll<HTMLButtonElement>(
-    "form button[type=button]",
-  );
-  ranges[2].click();
+  const yearBtn = [...root.querySelectorAll<HTMLButtonElement>("form button")].find(
+    (b) => b.textContent?.trim() === "近 1 年",
+  )!;
+  yearBtn.click();
   await flush();
   expect(submit.disabled).toBe(true);
   expect(root.textContent).toContain("95");
-  ranges[0].click();
+  const monthBtn = [...root.querySelectorAll<HTMLButtonElement>("form button")].find(
+    (b) => b.textContent?.trim() === "近 1 月",
+  )!;
+  monthBtn.click();
   await flush();
   payload.backtests = { id: 9, status: "PENDING", items: [], total: 0 };
   root.querySelector("form")!.dispatchEvent(new Event("submit"));
@@ -445,6 +544,7 @@ it("回测模式切换、95天拦截、参数类型及完成后加载交割", as
     ),
   ).toBe(true);
 });
+
 it("切换历史运行时取消旧请求，卸载时取消当前轮询", async () => {
   const { default: Backtest } = await import("../src/Backtest.vue");
   const first = {
@@ -452,6 +552,8 @@ it("切换历史运行时取消旧请求，卸载时取消当前轮询", async (
     status: "RUNNING",
     progressPct: 15,
     mode: "FAST_DISCIPLINE",
+    startDate: "2026-01-01",
+    endDate: "2026-06-01",
   };
   const second = { ...first, id: 2, progressPct: 40 };
   const fetch = await render(Backtest, {
@@ -460,15 +562,10 @@ it("切换历史运行时取消旧请求，卸载时取消当前轮询", async (
     "backtests/1": first,
     "backtests/2": second,
   });
-  const history = root.querySelector<HTMLSelectElement>(
-    '[aria-label="历史运行"]',
-  )!;
   const signal = (id: number) =>
     fetch.mock.calls.find(([url]) => url.endsWith("/backtests/" + id))![1]
       .signal!;
-  history.value = "2";
-  history.dispatchEvent(new Event("change"));
-  await flush();
+  await selectNaiveOption(root, "历史运行", "记录 2");
   expect(signal(1).aborted).toBe(true);
   expect(root.textContent).toContain("40%");
   expect(signal(2).aborted).toBe(false);
@@ -477,6 +574,7 @@ it("切换历史运行时取消旧请求，卸载时取消当前轮询", async (
   app = createApp({ render: () => h("div") });
   app.mount(root);
 });
+
 it.each([
   ["SUCCESS", "成功"],
   ["FAILED", "失败"],
@@ -519,6 +617,7 @@ it.each([
     fetch.mock.calls.filter(([url]) => url.endsWith("/system/jobs?days=7")),
   ).toHaveLength(2);
 });
+
 const health = {
   status: "OK",
   residentMemoryMb: 128,
@@ -528,7 +627,8 @@ const health = {
   latestDailySyncAt: "2026-12-16 16:00:00",
   llmStatus: "OK",
 };
-it("任务日志表格全量映射 Phase 1 与 Phase 2 任务名且不回退系统任务", async () => {
+
+it("任务日志表格全量映射 Phase 1 与 Phase 2 及 V2.0 雷达任务名且不回退系统任务", async () => {
   const cases: [string, string][] = [
     ["manual_backup", "手动执行备份"],
     ["job_manual_backup", "手动执行备份"],
@@ -548,6 +648,10 @@ it("任务日志表格全量映射 Phase 1 与 Phase 2 任务名且不回退系�
     ["job_sentinel_watch", "观察池巡检"],
     ["sentinel_heartbeat_600519", "盘中巡检心跳（600519）"],
     ["paper_pending_600519", "模拟仓跌停待卖登记（600519）"],
+    ["radar_premarket", "盘前全球视野映射"],
+    ["job_radar_postmarket", "盘后产业风口复盘"],
+    ["radar_intraday", "盘中产业雷达轻巡检"],
+    ["radar_sandbox_backfill", "沙盘推演复盘回填"],
   ];
   await render(Settings, {
     settings,
@@ -573,6 +677,7 @@ it("任务日志表格全量映射 Phase 1 与 Phase 2 任务名且不回退系�
     expect(lines[idx]).not.toContain(jobName);
   });
 });
+
 it("任务日志摘要防御性转换英文枚举且不误伤小写文件路径", async () => {
   const localPath = "/data/backups/stop_loss_20261216.sqlite";
   await render(Settings, {
@@ -642,7 +747,6 @@ it("任务日志摘要防御性转换英文枚举且不误伤小写文件路径"
 });
 
 it("4位小数成交价触发税费预览与含费成本价开关全流程", async () => {
-  HTMLDialogElement.prototype.showModal = vi.fn();
   const position = {
     code: "600001",
     name: "测试标的",
@@ -694,11 +798,9 @@ it("4位小数成交价触发税费预览与含费成本价开关全流程", asy
     if (path === "stocks/search") {
       return Response.json({
         code: "OK",
-        data: {
-          items: [
-            { code: "600002", name: "新标的", board: "MAIN", boardAllowed: true },
-          ],
-        },
+        data: [
+          { code: "600002", name: "新标的", board: "MAIN", boardAllowed: true },
+        ],
       });
     }
     return Response.json({ code: "OK", data: null });
@@ -734,43 +836,46 @@ it("4位小数成交价触发税费预览与含费成本价开关全流程", asy
     JSON.parse(String(feePreviewCalls().at(-1)![1]?.body)),
   ).toMatchObject({ side: "BUY", price: "5.5905", shares: 1000 });
 
-  const inputs = [...root.querySelectorAll<HTMLInputElement>(".numbers input")];
-  const priceInput = inputs[0];
-  const sharesInput = inputs[1];
-  const feeInput = inputs[3];
-  const feeCheckbox = root.querySelector<HTMLInputElement>(
-    ".fee-toggle input[type=checkbox]",
+  const priceInput = document.body.querySelector<HTMLInputElement>(
+    'input[aria-label="成交价格（元）"]',
+  )!;
+  const sharesInput = document.body.querySelector<HTMLInputElement>(
+    'input[aria-label="成交股数（股）"]',
+  )!;
+  const feeInput = document.body.querySelector<HTMLInputElement>(
+    'input[aria-label="交易税费（元）"]',
+  )!;
+  const feeCheckbox = document.body.querySelector<HTMLElement>(
+    ".fee-toggle .n-checkbox",
   )!;
   expect(feeCheckbox).toBeTruthy();
-  expect(feeCheckbox.checked).toBe(false);
+  expect(feeCheckbox.getAttribute("aria-checked")).toBe("false");
   expect(feeInput.value).toBe("5.06");
   expect(feeInput.disabled).toBe(false);
 
   // 勾选含费成本价开关
   feeCheckbox.click();
   await flush();
-  expect(feeCheckbox.checked).toBe(true);
+  expect(feeCheckbox.getAttribute("aria-checked")).toBe("true");
   expect(feeInput.value).toBe("0.00");
   expect(feeInput.disabled).toBe(true);
-  expect(root.textContent).toContain(
+  expect(document.body.textContent).toContain(
     "成交额 5590.50 · 实计税费 0.00（已勾选含费成本价，不重复计费）",
   );
 
   // 修改价格与股数后仍保持 totalFeeOverride="0.00" 且刷新成交额
-  priceInput.value = "5.6005";
-  priceInput.dispatchEvent(new Event("input"));
-  sharesInput.value = "2000";
-  sharesInput.dispatchEvent(new Event("input"));
+  setInput(priceInput, "5.6005");
+  setInput(sharesInput, "2000");
   await new Promise((r) => setTimeout(r, 250));
   expect(feeInput.value).toBe("0.00");
   expect(feeInput.disabled).toBe(true);
-  expect(root.textContent).toContain(
+  expect(document.body.textContent).toContain(
     "成交额 11201.00 · 实计税费 0.00（已勾选含费成本价，不重复计费）",
   );
 
   // 提交携带 4 位小数 price 与 totalFeeOverride="0.00"
-  root
-    .querySelector("form")!
+  document.body
+    .querySelector(".n-modal form")!
     .dispatchEvent(new Event("submit", { cancelable: true }));
   await flush();
   const buyPost = fn.mock.calls.find(
@@ -786,28 +891,26 @@ it("4位小数成交价触发税费预览与含费成本价开关全流程", asy
   // 取消勾选恢复自动估算与可编辑
   feeCheckbox.click();
   await flush();
-  expect(feeCheckbox.checked).toBe(false);
+  expect(feeCheckbox.getAttribute("aria-checked")).toBe("false");
   expect(feeInput.disabled).toBe(false);
   expect(feeInput.value).toBe("5.06");
-  expect(root.textContent).toContain("佣金 5.00");
+  expect(document.body.textContent).toContain("佣金 5.00");
 
   // 再次勾选后通过搜索 pick() 切换标的，开关重置为 false
   feeCheckbox.click();
   await flush();
-  expect(feeCheckbox.checked).toBe(true);
-  const searchInput = root.querySelector<HTMLInputElement>(
-    'input[placeholder*="代码"]',
+  expect(feeCheckbox.getAttribute("aria-checked")).toBe("true");
+  const searchInput = document.body.querySelector<HTMLInputElement>(
+    'input[aria-label="股票联想"]',
   )!;
-  searchInput.value = "600002";
-  searchInput.dispatchEvent(new Event("input"));
+  setInput(searchInput, "600002");
   await new Promise((r) => setTimeout(r, 320));
-  root.querySelector<HTMLButtonElement>(".results button")!.click();
+  document.body.querySelector<HTMLButtonElement>(".results button")!.click();
   await flush();
-  expect(feeCheckbox.checked).toBe(false);
+  expect(feeCheckbox.getAttribute("aria-checked")).toBe("false");
 });
 
 it("含费开关在切换卖出模式后隐藏且提交不携带锁定0.00", async () => {
-  HTMLDialogElement.prototype.showModal = vi.fn();
   const position = {
     code: "600001",
     name: "测试标的",
@@ -843,22 +946,22 @@ it("含费开关在切换卖出模式后隐藏且提交不携带锁定0.00", asy
     { order: { side: "BUY", seed: position } },
   );
   await new Promise((r) => setTimeout(r, 250));
-  const feeCheckbox = root.querySelector<HTMLInputElement>(
-    ".fee-toggle input[type=checkbox]",
+  const feeCheckbox = document.body.querySelector<HTMLElement>(
+    ".fee-toggle .n-checkbox",
   )!;
   feeCheckbox.click();
   await flush();
-  expect(feeCheckbox.checked).toBe(true);
+  expect(feeCheckbox.getAttribute("aria-checked")).toBe("true");
 
-  const sellBtn = [...root.querySelectorAll("button")].find(
+  const sellBtn = [...document.body.querySelectorAll("button")].find(
     (b) => b.textContent?.trim() === "卖出",
   )!;
   sellBtn.click();
   await new Promise((r) => setTimeout(r, 250));
-  expect(root.querySelector(".fee-toggle")).toBeNull();
+  expect(document.body.querySelector(".fee-toggle")).toBeNull();
 
-  root
-    .querySelector("form")!
+  document.body
+    .querySelector(".n-modal form")!
     .dispatchEvent(new Event("submit", { cancelable: true }));
   await flush();
   const post = fetch.mock.calls.find(
@@ -870,7 +973,6 @@ it("含费开关在切换卖出模式后隐藏且提交不携带锁定0.00", asy
 });
 
 it("买入5位小数价格即时提示价格最多支持4位小数且不触发预览", async () => {
-  HTMLDialogElement.prototype.showModal = vi.fn();
   const fetch = await render(
     Trade,
     { "portfolio/overview": { positions: [] }, settings: {} },
@@ -887,18 +989,18 @@ it("买入5位小数价格即时提示价格最多支持4位小数且不触发�
       },
     },
   );
-  const priceInput = root.querySelector<HTMLInputElement>(".numbers input")!;
-  priceInput.value = "5.59051";
-  priceInput.dispatchEvent(new Event("input"));
+  const priceInput = document.body.querySelector<HTMLInputElement>(
+    'input[aria-label="成交价格（元）"]',
+  )!;
+  setInput(priceInput, "5.59051");
   await new Promise((r) => setTimeout(r, 240));
-  expect(root.textContent).toContain("价格最多支持 4 位小数");
+  expect(document.body.textContent).toContain("价格最多支持 4 位小数");
   expect(fetch.mock.calls.some(([u]) => String(u).includes("fee-preview"))).toBe(
     false,
   );
 });
 
 it("调整风险线支持4位小数并拦截5位小数", async () => {
-  HTMLDialogElement.prototype.showModal = vi.fn();
   const position = {
     code: "600001",
     name: "测试标的",
@@ -919,25 +1021,27 @@ it("调整风险线支持4位小数并拦截5位小数", async () => {
     },
     { order: { side: "risk", seed: position } },
   );
-  expect(root.querySelector(".fee-toggle")).toBeNull();
-  const inputs = [...root.querySelectorAll<HTMLInputElement>(".numbers input")];
-  inputs[0].value = "5.20051";
-  inputs[0].dispatchEvent(new Event("input"));
-  inputs[1].value = "6.2005";
-  inputs[1].dispatchEvent(new Event("input"));
-  root
-    .querySelector("form")!
+  expect(document.body.querySelector(".fee-toggle")).toBeNull();
+  const stopInput = document.body.querySelector<HTMLInputElement>(
+    'input[aria-label="铁律止损价"]',
+  )!;
+  const targetInput = document.body.querySelector<HTMLInputElement>(
+    'input[aria-label="第一目标止盈价"]',
+  )!;
+  setInput(stopInput, "5.20051");
+  setInput(targetInput, "6.2005");
+  document.body
+    .querySelector(".n-modal form")!
     .dispatchEvent(new Event("submit", { cancelable: true }));
   await flush();
-  expect(root.textContent).toContain("价格最多支持 4 位小数");
+  expect(document.body.textContent).toContain("价格最多支持 4 位小数");
   expect(fetch.mock.calls.some(([u]) => String(u).includes("/discipline"))).toBe(
     false,
   );
 
-  inputs[0].value = "5.2005";
-  inputs[0].dispatchEvent(new Event("input"));
-  root
-    .querySelector("form")!
+  setInput(stopInput, "5.2005");
+  document.body
+    .querySelector(".n-modal form")!
     .dispatchEvent(new Event("submit", { cancelable: true }));
   await flush();
   const patch = fetch.mock.calls.find(([u]) =>
@@ -1001,7 +1105,7 @@ it("自选股自定义价位支持4位小数并精准拦截5位小数", async ()
   const itemForm = root.querySelector<HTMLFormElement>("form.line")!;
   expect(itemForm.hasAttribute("novalidate")).toBe(true);
   const priceInputs = [
-    ...itemForm.querySelectorAll<HTMLInputElement>("input.short"),
+    ...itemForm.querySelectorAll<HTMLInputElement>(".short input"),
   ];
   expect(priceInputs).toHaveLength(4);
   for (const input of priceInputs) {
@@ -1009,30 +1113,24 @@ it("自选股自定义价位支持4位小数并精准拦截5位小数", async ()
   }
 
   // 5 位小数拦截并提示精准中文
-  priceInputs[0].value = "5.59051";
-  priceInputs[0].dispatchEvent(new Event("input"));
+  setInput(priceInputs[0], "5.59051");
   itemForm.dispatchEvent(new Event("submit", { cancelable: true }));
   await flush();
   expect(desk.notice).toBe("价格最多支持 4 位小数");
   expect(fn.mock.calls.some(([, o]) => o?.method === "PUT")).toBe(false);
 
   // 非正数拦截并提示大于 0 的对应字段
-  priceInputs[0].value = "0";
-  priceInputs[0].dispatchEvent(new Event("input"));
+  setInput(priceInputs[0], "0");
   itemForm.dispatchEvent(new Event("submit", { cancelable: true }));
   await flush();
   expect(desk.notice).toBe("请填写大于 0 的低吸下限");
   expect(fn.mock.calls.some(([, o]) => o?.method === "PUT")).toBe(false);
 
   // 4 位小数正常提交保存
-  priceInputs[0].value = "5.5905";
-  priceInputs[0].dispatchEvent(new Event("input"));
-  priceInputs[1].value = "5.8005";
-  priceInputs[1].dispatchEvent(new Event("input"));
-  priceInputs[2].value = "5.2005";
-  priceInputs[2].dispatchEvent(new Event("input"));
-  priceInputs[3].value = "6.5005";
-  priceInputs[3].dispatchEvent(new Event("input"));
+  setInput(priceInputs[0], "5.5905");
+  setInput(priceInputs[1], "5.8005");
+  setInput(priceInputs[2], "5.2005");
+  setInput(priceInputs[3], "6.5005");
   itemForm.dispatchEvent(new Event("submit", { cancelable: true }));
   await flush();
   const put = fn.mock.calls.find(([, o]) => o?.method === "PUT")!;
