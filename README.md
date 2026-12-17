@@ -1,0 +1,191 @@
+# 观澜 · 个人 A 股智能盯盘与波段决策平台 (`my-stock`)
+
+一套专为个人投资者（尤其是工作日白天无暇盯盘的上班族）打造的 **A 股波段选股、盘中自动盯盘与买卖纪律辅助平台**。
+
+深度融合 **同花顺官方金融数据（[`Financial-API`](https://github.com/Hithink-Tech-Org/Financial-API)）**、**金融 K 线基座大模型（[`Kronos`](https://github.com/shiyu-coder/Kronos)）** 与 **自定义 OpenAI 兼容文字大模型**，以 **「纪律大于预测 · 先验钞再上桌 · 零公网暴露」** 为核心原则，解决个人交易中「不知买什么、上班没空盯、凭感觉追涨杀跌、缺少止盈止损纪律」四大痛点。
+
+---
+
+## 核心特性
+
+### 1. 大盘环境总闸门（市场温度计）
+- 综合上证指数与沪深 300 均线趋势、全市场涨跌家数占比、跌停家数与两市成交额动态判定 **绿灯（进攻期）/ 黄灯（震荡期）/ 红灯（防守期）** 并给出总仓位上限建议。
+- **红灯熔断保护**：当大盘破位或跌停潮触发红灯时，自动暂停推送新买点，仅守护已有持仓的止损撤退，从源头避免系统性下跌行情中逆势开仓。
+
+### 2. 四层漏斗盘后选股 + Kronos 概率通道 + 大模型大白话解读
+- **第 1 层 · 硬性排雷黑名单**：按已开启板块权限（默认沪深主板 `60/00`，可按需勾选创业板/科创板/北交所）一票否决 `ST/*ST`、退市风险、亏损/预亏暴雷、近 90 日立案或违规减持、上市未满 180 天次新股及低流动性冷门股。
+- **第 2 层 · 主线板块与低吸形态初筛**：锁定资金持续关注的主线行业/概念，筛选「上升趋势缩量回踩支撑企稳（回调低吸）」或「底部温和放量突破（温和启动）」标的，绝不追连板暴涨妖股；自动合并用户 **自选观察池**。
+- **第 3 层 · Apple Silicon `MPS` 加速 Kronos 预测**：在隔离短生命周期子进程中启用 `Kronos` 多路径采样推理，输出未来 5~10 个交易日的 `P20 / P50 / P80` 价格概率通道带，严格遵循 **宁缺毋滥** 原则（默认仅保留预期盈亏比 `≥ 2.0` 的候选计划）。
+- **第 4 层 · 文字大模型白话投研翻译**：结合最新财报估值与公告快讯，生成「为什么关注、排雷与潜在风险、明日具体挂单区间与整手股数」三句通俗中文点评（未配置或超时自动无缝降级为规则白话模板）。
+
+### 3. 盘中双源热备盯盘哨兵 + 钉钉机器人防骚扰推送
+- **交易日自动巡检**：严格遵循 A 股官方交易日历，仅在交易时段（`09:15–11:30`、`13:00–15:05`）后台巡检，其余时段自动休眠。
+- **双行情源无缝故障切换**：全程同花顺实时快照优先，连续失败自动无缝切换至东财/AKShare 免费备源并定时探活回切；双源同时中断时暂停发信号防脏数据误报。
+- **贴合 A 股实战的持仓守护**：
+  - **铁律止损 + T+1 智能拆分**：跌破止损线立即告警，自动区分「今日可卖股数」与「今日新买 T+1 冻结股数」；
+  - **移动止盈保护**：浮盈达标后自动激活最高价回撤保护线，防止坐过山车并吃满主升波段；
+  - **时间止损 & 突发公告解读**：横盘滞涨超期提醒换股；持仓发布新公告时自动判定【利好 / 中性 / 利空】并推送摘要；
+  - **除权除息自动折算**：盘前检测持仓分红送股，自动等比折算持仓股数、成本价与止损/止盈线，彻底杜绝除权自然跳空引发假止损警报。
+- **防骚扰机制**：同一标的同一信号当日默认仅推 1 次钉钉卡片（支持单票今日静默），配合 `09:10 盘前速览`、`15:15 收盘小结`、`16:30 明日计划` 三份定时简报。
+
+### 4. 双账本（10 万自动模拟验钞仓 + 5 秒实盘记账）与双模式历史回测
+- **我的实盘持仓账本**：不直连券商交易接口；支持 **1~4 位小数成交价**（如 `5.5905`）与 **「按券商含费成本价录入（税费自动置 0）」** 快捷开关，全链路采用 `Decimal` 精确核算佣金（含最低 5 元）、过户费与卖出印花税，加仓止损默认遵循「只上不下」风控底线。
+- **10 万系统自动模拟验钞仓**：独立 10 万虚拟本金，按盘中实时优先 + 盘后校准兜底 + 涨跌停顺延规则自动撮合，提供「模拟仓 vs 我的实盘 vs 沪深 300」三曲线同屏对照。
+- **双模式历史策略回测器**：基于本地 10 年全市场 DuckDB 日线库，支持 **1~2 年快速纪律回测（秒级~分钟级）** 与 **近 1~3 个月含 Kronos AI 推理完整回测**，支持全量筛选结果一键导出 `.xlsx`。
+
+### 5. 电脑大屏 + 手机竖屏自适应内网工作台
+- 清爽浅色金融作战台主题（支持深浅色切换），严格遵循 **A 股红涨绿跌** 视觉规范，同时适配桌面大屏（`1440×900`）与手机竖屏（`375×812`）。
+- 仅监听内网端口（默认 `0.0.0.0:8686`），配合家庭局域网或 WireGuard 内网直连，从手机钉钉卡片即可一键跳转查看 K 线预测通道或 5 秒记账。
+
+---
+
+## 系统架构与技术栈
+
+```mermaid
+flowchart TB
+    subgraph Client["内网访问端（局域网 / WireGuard 直连）"]
+        PC["桌面浏览器工作台"]
+        Mobile["手机竖屏浏览器"]
+        Ding["钉钉群自定义机器人"]
+    end
+
+    subgraph Host["macOS 主机 (Apple Silicon M4 原生 / launchd 守护)"]
+        subgraph MainProc["常驻主进程 FastAPI + APScheduler (禁引 torch, RSS ≤ 300MB)"]
+            API["FastAPI REST + Vue 3 SPA 静态托管 (:8686)"]
+            Sentinel["盘中双源盯盘哨兵 & 防骚扰引擎"]
+            Ledger["Decimal 双账本引擎 (T+1 FIFO / 除权折算 / 10万模拟仓)"]
+            Funnel["四层漏斗选股 & 双模式回测编排"]
+        end
+
+        subgraph Workers["按需短生命周期子进程 (算完即退, 100% 释放统一内存)"]
+            KronosRunner["kronos_runner (PyTorch MPS / CPU 降级)"]
+            ParquetRunner["parquet_ingest_runner (10年千万行分年流式灌库)"]
+        end
+
+        subgraph Storage["本地双存储引擎与仓外密钥"]
+            SQLite[("data/app.sqlite (WAL OLTP 21表)")]
+            DuckDB[("data/market.duckdb (OLAP 7表 · 1000万+日K)")]
+            MasterKey["~/.config/my_stock/master.key (Fernet 0600)"]
+        end
+    end
+
+    PC & Mobile -->|HTTP :8686| API
+    Sentinel -->|HTTPS Webhook| Ding
+    Funnel -.->|JSON IPC| KronosRunner
+    Funnel -.->|Subprocess| ParquetRunner
+    API & Sentinel & Ledger & Funnel --> SQLite
+    Funnel & ParquetRunner --> DuckDB
+    API --> MasterKey
+```
+
+| 分层 | 技术选型 |
+| :--- | :--- |
+| **后端与调度** | Python 3.12 (`uv` 锁定虚拟环境) · FastAPI · Uvicorn · APScheduler (`Asia/Shanghai`) · `Decimal` 精确账本 |
+| **双引擎存储** | **SQLite 3 (WAL)** 负责实盘/模拟账本、配置与警报流水；**DuckDB + Parquet** 负责 10 年全市场千万行日 K 与高速回测 |
+| **AI 推理与解读** | 本地独立子进程 `Kronos`（默认 `Kronos-small`，支持 Apple Silicon `mps` 加速与 `hf-mirror` 自动回退）+ OpenAI 兼容文字大模型 |
+| **前端工作台** | Vue 3 · TypeScript · Vite 6 · Pinia · Naive UI · Tailwind CSS · ECharts 5 |
+| **常驻与备份** | macOS `launchd` 开机自启守护 · 每日 `17:00` SQLite 在线原子热备 + 可选家用 NAS 挂载目录冷备 |
+
+---
+
+## 快速开始
+
+### 1. 环境准备
+- **操作系统**：推荐 macOS（Apple Silicon M 系列芯片可原生开启 PyTorch `mps` GPU 加速；普通 CPU 环境亦可自动降级运行）
+- **基础工具**：[`uv`](https://docs.astral.sh/uv/)（管理 Python 3.12 环境）、`Node.js 22+`（构建前端静态产物）、`Git`
+
+### 2. 克隆仓库与只读外部组件
+
+本项目通过 [`vendor.lock.json`](vendor.lock.json) 锁定两个只读外部开源仓库，将其克隆至项目根目录即可（已由 `.gitignore` 隔离，零侵入上游源码）：
+
+```bash
+git clone git@github.com:peterxli/my-stock.git
+cd my-stock
+
+# 拉取只读外部依赖：Kronos (K线预测模型) 与 Financial-API (同花顺金融数据服务)
+git clone https://github.com/shiyu-coder/Kronos.git Kronos
+git -C Kronos checkout 67b630e67f6a18c9e9be918d9b4337c960db1e9a
+
+git clone https://github.com/Hithink-Tech-Org/Financial-API.git Financial-API
+git -C Financial-API checkout 7ca5f59299262c8911091d9e9e1f7aa713b96baa
+```
+
+### 3. 安装依赖与构建前后端
+
+```bash
+# 1. 同步后端 Python 3.12 锁定依赖
+cd backend
+uv sync --frozen
+cd ..
+
+# 2. 构建前端生产静态包（由 FastAPI 同端口一体化托管）
+cd frontend
+npm ci
+npm run build
+cd ..
+```
+
+### 4. 启动服务
+
+**方式 A：安装为 macOS `launchd` 开机自启常驻服务（推荐）**
+
+```bash
+./deploy/install_launchd.sh install
+./deploy/healthcheck.sh
+```
+
+常用运维管理命令：
+```bash
+./deploy/install_launchd.sh status    # 查看服务状态与健康指标
+./deploy/install_launchd.sh restart   # 平滑重启服务
+./deploy/install_launchd.sh stop      # 停止服务
+```
+
+**方式 B：本地前台手动启动（开发调试）**
+
+```bash
+cd backend
+uv run uvicorn app.main:app --host 0.0.0.0 --port 8686
+```
+
+---
+
+## 首次使用 3 分钟配置指南
+
+服务启动后，在浏览器打开 **`http://127.0.0.1:8686`**，进入 **「系统配置中心」**：
+
+1. **资金与板块权限**：设置实盘总本金、单票仓位上限（默认 `30%`）与已开通板块开关（默认仅开启沪深主板 `60/00`）。
+2. **同花顺 API Key**：前往 [同花顺金融数据管理台](https://fuyao.aicubes.cn/admin/) 登录获取 API Key，填入后点击 **「立即体检」** 确认主备行情源连通。
+3. **自建/兼容文字大模型（可选）**：填入任意 OpenAI 兼容接口的 `Base URL`、`API Key` 与 `Model Name`，点击 **「一键测试大模型连通性」**。
+4. **钉钉群机器人与内网跳转（可选）**：填入钉钉自定义机器人 HTTPS `Webhook URL`（及可选加签 `Secret`）与内网访问地址（如 `http://192.168.x.x:8686`），点击 **「一键发测试消息」**。
+5. **触发首次全量建库与选股**：回到首页 **「今日作战台」** 点击 **「手动重跑盘后选股」**。首次运行会自动下载全市场近 10 年日 K 线（超过 1,000 万行）与除权事件写入本地 `data/market.duckdb`，并自动缓存 `Kronos` 模型权重至 `~/.cache/huggingface/`（首次约需数分钟，后续每日均为秒级增量同步）。
+
+---
+
+## 目录结构与文档索引
+
+```text
+my-stock/
+├── backend/                 # Python 3.12 FastAPI 后端、四层漏斗、双账本、哨兵与独立推理/灌库子进程
+├── frontend/                # Vue 3 + TypeScript + Naive UI + ECharts 5 双端响应式工作台
+├── deploy/                  # macOS launchd 常驻部署脚本、健康探活与备份恢复演练手册
+├── docs/
+│   ├── PRD.md               # 产品需求规格说明书（V1.2 终审定稿）
+│   └── architecture/        # 总体架构设计、SQLite/DuckDB DDL、OpenAPI 3.1 契约、Spec 与验收标准
+├── .env.example             # 非敏感环境变量示例模板
+├── vendor.lock.json         # 外部只读开源仓库版本锁定清单
+└── AGENTS.md                # 研发协作边界与工程安全红线规范
+```
+
+- 产品需求文档：[docs/PRD.md](docs/PRD.md)
+- 总体技术架构方案：[docs/architecture/TECHNICAL_ARCHITECTURE_V1.0.md](docs/architecture/TECHNICAL_ARCHITECTURE_V1.0.md)
+- 数据库契约（SQLite + DuckDB）：[docs/architecture/schema.sql](docs/architecture/schema.sql)
+- 接口契约（OpenAPI 3.1）：[docs/architecture/openapi.yaml](docs/architecture/openapi.yaml)
+- 运维与灾难恢复手册：[deploy/README.md](deploy/README.md) · 后端说明：[backend/README.md](backend/README.md) · 前端说明：[frontend/README.md](frontend/README.md)
+
+---
+
+## 隐私安全与免责声明
+
+- **本地加密与零公网暴露**：所有外部密钥（同花顺 Key、大模型 Key、钉钉加签密钥）均使用存放在仓库目录之外的 `0600` 随机主密钥（`~/.config/my_stock/master.key`）经 Fernet 加密后存入本地 `data/app.sqlite`，接口仅回显前 4 后 4 掩码；`data/` 目录下的全部行情、个人持仓账本、备份与日志均被 `.gitignore` 严格忽略，绝不上传代码仓库。
+- **非投资建议声明**：本平台所有量化筛选、模型概率通道预测、回测统计与大模型白话解读仅供个人技术学习、历史研究与交易纪律辅助，**不构成任何证券投资建议或收益承诺**。股市有风险，实盘交易请务必独立判断并严格做好风险控制。
