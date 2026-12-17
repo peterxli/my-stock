@@ -4,6 +4,7 @@ import contextlib
 import gc
 import json
 import os
+import re
 import resource
 import sys
 import time
@@ -11,6 +12,59 @@ import time
 HF_DEFAULT_ENDPOINT = "https://huggingface.co"
 HF_MIRROR = "https://hf-mirror.com"
 _ENV_TRUE_VALUES = {"1", "true", "yes", "on"}
+_ROPE_CACHE_ATTRS = ("seq_len_cached", "cos_cached", "sin_cached")
+_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+_AUTH_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic)\s+[^\s,;'\")}\]<>]+")
+_KV_SECRET_RE = re.compile(
+    r"(?i)(['\"]?(?:x-api-key|api[_-]?key|authorization|access[_-]?token|refresh[_-]?token|"
+    r"token|secret|password|passwd|pwd|signature|sig)['\"]?\s*[:=]\s*)"
+    r"(?:\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'|[^\s,;'\")}\]&<>]+)"
+)
+_TOKEN_PREFIX_RE = re.compile(
+    r"\b(?:hf_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{8,})\b"
+)
+
+
+def _reset_rope_caches(*objects) -> None:
+    seen: set[int] = set()
+    for obj in objects:
+        if obj is None:
+            continue
+        candidates = [obj]
+        modules_fn = getattr(obj, "modules", None)
+        if callable(modules_fn):
+            try:
+                candidates.extend(modules_fn())
+            except Exception:
+                pass
+        for module in candidates:
+            if module is None:
+                continue
+            mod_id = id(module)
+            if mod_id in seen:
+                continue
+            seen.add(mod_id)
+            for attr in _ROPE_CACHE_ATTRS:
+                if hasattr(module, attr):
+                    setattr(module, attr, None)
+
+
+def _sanitize_err_msg(exc: BaseException) -> str:
+    msg = re.sub(r"\s+", " ", str(exc)).strip()
+    msg = _URL_RE.sub("[REDACTED_URL]", msg)
+    msg = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", msg)
+    msg = _KV_SECRET_RE.sub(r"\1[REDACTED]", msg)
+    msg = _TOKEN_PREFIX_RE.sub("[REDACTED]", msg)
+    return msg[:200]
+
+
+def _log_error(code, device, paths, exc: BaseException) -> None:
+    clean_msg = _sanitize_err_msg(exc)
+    print(
+        f"[kronos_runner] code={code} device={device} paths={paths} err={type(exc).__name__}: {clean_msg[:200]}",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def _env_is_true(name: str) -> bool:
@@ -94,6 +148,10 @@ def predict(request):
         "NeoQuasar/Kronos-Tokenizer-" + ("2k" if tier == "mini" else "base"),
     )
     model = _load_pretrained(Kronos, "NeoQuasar/Kronos-" + tier)
+    if callable(getattr(tokenizer, "eval", None)):
+        tokenizer.eval()
+    if callable(getattr(model, "eval", None)):
+        model.eval()
     use_mps = torch.backends.mps.is_available()
     if use_mps:
         torch.mps.set_per_process_memory_fraction(
@@ -112,6 +170,7 @@ def predict(request):
         ]:
             samples = predictor = None
             try:
+                _reset_rope_caches(model, tokenizer)
                 df = pd.DataFrame(stock["bars"]).rename(columns={"turnover": "amount"})
                 x = pd.to_datetime(df.pop("date"))
                 y = pd.to_datetime(pd.Series(stock["dates"]))
@@ -147,9 +206,10 @@ def predict(request):
                     ms=int((time.monotonic() - start) * 1000),
                 )
                 break
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_error(code, device, n, exc)
             finally:
+                _reset_rope_caches(model, tokenizer)
                 del samples, predictor
                 gc.collect()
                 if use_mps:
@@ -163,7 +223,13 @@ if __name__ == "__main__":
     with contextlib.redirect_stdout(sys.stderr):
         try:
             result = predict(request)
-        except Exception:
+        except Exception as exc:
+            _log_error(
+                "ALL",
+                "init",
+                request.get("paths", 0) if isinstance(request, dict) else 0,
+                exc,
+            )
             result = {s["code"]: {"status": "UNAVAILABLE"} for s in request["stocks"]}
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (
         1 if sys.platform == "darwin" else 1024

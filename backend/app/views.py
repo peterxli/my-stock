@@ -5,14 +5,15 @@ from . import backtest, funnel, ledger, news, sentinel
 from .db import (
     D,
     Error,
-    amount,
     boards,
     dto,
+    format_price,
     insert,
     market,
     money,
     now,
     one,
+    price_amount,
     require,
     rows,
     settings,
@@ -157,7 +158,7 @@ def save_watch(c, r, code=None):
         require(old)
     for k, v in r.items():
         if k.startswith("custom_") and v is not None:
-            r[k] = money(amount(v, k))
+            r[k] = format_price(price_amount(v, k, "有效价格"))
     merged = old | r
     if (
         merged.get("custom_buy_low")

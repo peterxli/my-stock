@@ -412,7 +412,7 @@ def test_settings(client, storage, caplog):
 
 
 def test_contract(client):
-    assert main.contract["info"]["version"] == "1.0.2"
+    assert main.contract["info"]["version"] == "1.0.3"
     paths = {
         (r.path, r.operation_id) for r in main.app.routes if r.path.startswith(API)
     }

@@ -6,10 +6,12 @@ from .db import (
     amount,
     calendar_fallback,
     dto,
+    format_price,
     insert,
     market,
     money,
     one,
+    price_amount,
     require,
     rows,
     settings,
@@ -27,7 +29,7 @@ def fees(s, r):
         raise Error("shares", "股数超出存储范围")
     if r["side"] == "BUY" and n % 100:
         raise Error("shares", "买入必须为100股整数倍", "LOT_SIZE_INVALID")
-    g = amount(r["price"], "price") * n
+    g = price_amount(r.get("price"), "price", "成交价格") * n
     a = money(max(D(s["min_commission"]), g * D(s["commission_rate"])))
     b = money(g * D(s["transfer_fee_rate"]))
     tax = money(g * D(s["stamp_duty_rate"]) if r["side"] == "SELL" else 0)
@@ -50,7 +52,11 @@ def apply_action(c, p, event):
     ratio = 1 + D(str(event["bonus_per_share"]))
 
     def price(v):
-        return money((D(v) - d) / ratio) if v else None
+        return (
+            format_price((D(v) - d) / ratio, min_decimals=2, max_decimals=4)
+            if v
+            else None
+        )
 
     def shares(n):
         return int(money(n * ratio, "1"))
@@ -154,7 +160,9 @@ def apply_trade(c, t, *, undo_buy=False):
         basis += gross + fee
         fields = dict(
             total_shares=total + n,
-            avg_cost_incl_fee=money(basis / (total + n), "0.001"),
+            avg_cost_incl_fee=format_price(
+                basis / (total + n), min_decimals=2, max_decimals=4
+            ),
             total_cost_basis=money(basis),
             stop_loss_price=t["stop_loss_price"],
             target_profit_price=t["target_profit_price"],
@@ -180,7 +188,9 @@ def apply_trade(c, t, *, undo_buy=False):
                 buy_date=day,
                 initial_shares=n,
                 remaining_shares=n,
-                unit_cost_incl_fee=money((gross + fee) / n, "0.001"),
+                unit_cost_incl_fee=format_price(
+                    (gross + fee) / n, min_decimals=2, max_decimals=4
+                ),
             ),
         )
         return
@@ -279,19 +289,19 @@ def create(c, r):
         )
     code = r["code"]
     p = position(c, code)
-    price = D(r["price"])
+    price = price_amount(r.get("price"), "price", "成交价格")
     if r["side"] == "BUY":
-        stop = amount(
-            r["stop_loss_price"]
+        stop = (
+            price_amount(r["stop_loss_price"], "stop_loss_price", "铁律止损价")
             if r.get("stop_loss_price") is not None
-            else money(price * (1 - D(s["default_stop_loss_pct"]) / 100)),
-            "stopLossPrice",
+            else D(format_price(price * (1 - D(s["default_stop_loss_pct"]) / 100)))
         )
-        target = amount(
-            r["target_profit_price"]
+        target = (
+            price_amount(
+                r["target_profit_price"], "target_profit_price", "第一目标止盈价"
+            )
             if r.get("target_profit_price") is not None
-            else money(price + (price - stop) * D(s["min_rr_ratio"])),
-            "targetProfitPrice",
+            else D(format_price(price + (price - stop) * D(s["min_rr_ratio"])))
         )
         if stop >= price:
             raise Error("stopLossPrice", "止损价必须低于成交价")
@@ -299,7 +309,10 @@ def create(c, r):
             raise Error("targetProfitPrice", "目标价必须高于成交价")
         if p and not r.get("allow_lower_stop_loss"):
             stop = max(stop, D(p["stop_loss_price"]))
-        f.update(stop_loss_price=money(stop), target_profit_price=money(target))
+        f.update(
+            stop_loss_price=format_price(stop),
+            target_profit_price=format_price(target),
+        )
     info = {k: p[k] for k in ("code", "name", "board", "thscode")} if p else stock(code)
     i = insert(
         c,
@@ -310,7 +323,7 @@ def create(c, r):
             trade_date=day,
             side=r["side"],
             shares=r["shares"],
-            price=money(price),
+            price=format_price(price),
             note=r.get("note", ""),
         ),
     )
@@ -347,7 +360,8 @@ def discipline(c, code, r):
     p = require(position(c, code))
     for k in ("stop_loss_price", "target_profit_price"):
         if k in r:
-            r[k] = money(amount(r[k], k))
+            label = "铁律止损价" if k == "stop_loss_price" else "第一目标止盈价"
+            r[k] = format_price(price_amount(r.get(k), k, label))
     if D(r.get("stop_loss_price", p["stop_loss_price"])) >= D(
         r.get("target_profit_price", p["target_profit_price"])
     ):
