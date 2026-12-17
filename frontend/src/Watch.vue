@@ -3,6 +3,7 @@ import { ref } from "vue";
 import { api, useDesk } from "./api";
 import { listing } from "./list";
 import { cn } from "./labels";
+import { checkPrice } from "./rules";
 import type {
   StockSearchItemDto,
   WatchlistItemDto,
@@ -41,8 +42,14 @@ function save(s: WatchlistItemDto) {
   const body: WatchlistUpdateRequest = {
     intradayWatchEnabled: s.intradayWatchEnabled,
   };
-  for (const k of Object.keys(fields) as (keyof typeof fields)[])
-    body[k] = s[k] || null;
+  for (const k of Object.keys(fields) as (keyof typeof fields)[]) {
+    const raw = s[k] == null ? "" : String(s[k]).trim();
+    if (raw) {
+      const err = checkPrice(raw, fields[k]);
+      if (err) return desk.tell(err);
+    }
+    body[k] = raw || null;
+  }
   if (
     body.customBuyLow &&
     body.customBuyHigh &&
@@ -94,6 +101,7 @@ function remove(code: string) {
         class="row line"
         v-for="s in data.items"
         :key="s.code"
+        novalidate
         @submit.prevent="save(s)"
       >
         <RouterLink :to="'/stock/' + s.code"
@@ -108,7 +116,7 @@ function remove(code: string) {
           }}<input
             class="short"
             inputmode="decimal"
-            pattern="[0-9]+([.][0-9]{1,2})?"
+            pattern="[0-9]+([.][0-9]{1,4})?"
             v-model="s[k]" /></label
         ><label
           ><input

@@ -9,7 +9,8 @@
     "dev": "vite",
     "build": "vite build",
     "type-check": "vue-tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "types:api": "node generate.mjs"
   },
   "dependencies": {
     "@lucide/vue": "^1.93.0",

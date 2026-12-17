@@ -11,6 +11,8 @@ import Home from "../src/Home.vue";
 import Screener from "../src/Screener.vue";
 import Trade from "../src/Trade.vue";
 import Settings from "../src/Settings.vue";
+import Watch from "../src/Watch.vue";
+import { useDesk } from "../src/api";
 import { webhookError } from "../src/rules";
 let app: App;
 const root = document.body.appendChild(document.createElement("div"));
@@ -637,4 +639,408 @@ it("任务日志摘要防御性转换英文枚举且不误伤小写文件路径"
   ]) {
     expect(text).not.toContain(rawEnum);
   }
+});
+
+it("4位小数成交价触发税费预览与含费成本价开关全流程", async () => {
+  HTMLDialogElement.prototype.showModal = vi.fn();
+  const position = {
+    code: "600001",
+    name: "测试标的",
+    latestPrice: "5.5905",
+    stopLossPrice: "5.00",
+    targetProfitPrice: "6.50",
+    totalShares: 1000,
+    sellableShares: 1000,
+    frozenShares: 0,
+  };
+  const fn = vi.fn(async (url: string, opts?: RequestInit) => {
+    const path = url.replace("/api/v1/", "").split("?")[0];
+    if (path === "portfolio/overview")
+      return Response.json({ code: "OK", data: { positions: [position] } });
+    if (path === "settings")
+      return Response.json({
+        code: "OK",
+        data: { defaultStopLossPct: "7", minRrRatio: "2" },
+      });
+    if (path === "portfolio/fee-preview") {
+      const body = JSON.parse(String(opts?.body ?? "{}"));
+      const gross = (Number(body.price) * Number(body.shares)).toFixed(2);
+      return Response.json({
+        code: "OK",
+        data: {
+          grossAmount: gross,
+          commission: "5.00",
+          transferFee: "0.06",
+          stampDuty: "0.00",
+          totalFee: "5.06",
+        },
+      });
+    }
+    if (path === "portfolio/trades" && opts?.method === "POST") {
+      const body = JSON.parse(String(opts.body));
+      return Response.json({
+        code: "OK",
+        data: {
+          trade: {
+            side: body.side,
+            name: "测试标的",
+            shares: body.shares,
+            realizedNetPnl: "0.00",
+          },
+          overview: { positions: [position] },
+        },
+      });
+    }
+    if (path === "stocks/search") {
+      return Response.json({
+        code: "OK",
+        data: {
+          items: [
+            { code: "600002", name: "新标的", board: "MAIN", boardAllowed: true },
+          ],
+        },
+      });
+    }
+    return Response.json({ code: "OK", data: null });
+  });
+  vi.stubGlobal("fetch", fn);
+  app = createApp({
+    render: () =>
+      h(Trade, {
+        order: {
+          side: "BUY",
+          seed: {
+            code: "600001",
+            name: "测试标的",
+            latestClose: "5.5905",
+            suggestedShares: 1000,
+            stopLossPrice: "5.1992",
+            targetPrice: "6.3732",
+          },
+        },
+      }),
+  });
+  app
+    .provide(routeLocationKey, { params: {} } as RouteLocationNormalizedLoaded)
+    .use(createPinia())
+    .component("RouterLink", { template: "<div/>", render: () => h("div") });
+  app.mount(root);
+  await new Promise((r) => setTimeout(r, 250));
+
+  const feePreviewCalls = () =>
+    fn.mock.calls.filter(([u]) => String(u).includes("fee-preview"));
+  expect(feePreviewCalls().length).toBeGreaterThanOrEqual(1);
+  expect(
+    JSON.parse(String(feePreviewCalls().at(-1)![1]?.body)),
+  ).toMatchObject({ side: "BUY", price: "5.5905", shares: 1000 });
+
+  const inputs = [...root.querySelectorAll<HTMLInputElement>(".numbers input")];
+  const priceInput = inputs[0];
+  const sharesInput = inputs[1];
+  const feeInput = inputs[3];
+  const feeCheckbox = root.querySelector<HTMLInputElement>(
+    ".fee-toggle input[type=checkbox]",
+  )!;
+  expect(feeCheckbox).toBeTruthy();
+  expect(feeCheckbox.checked).toBe(false);
+  expect(feeInput.value).toBe("5.06");
+  expect(feeInput.disabled).toBe(false);
+
+  // 勾选含费成本价开关
+  feeCheckbox.click();
+  await flush();
+  expect(feeCheckbox.checked).toBe(true);
+  expect(feeInput.value).toBe("0.00");
+  expect(feeInput.disabled).toBe(true);
+  expect(root.textContent).toContain(
+    "成交额 5590.50 · 实计税费 0.00（已勾选含费成本价，不重复计费）",
+  );
+
+  // 修改价格与股数后仍保持 totalFeeOverride="0.00" 且刷新成交额
+  priceInput.value = "5.6005";
+  priceInput.dispatchEvent(new Event("input"));
+  sharesInput.value = "2000";
+  sharesInput.dispatchEvent(new Event("input"));
+  await new Promise((r) => setTimeout(r, 250));
+  expect(feeInput.value).toBe("0.00");
+  expect(feeInput.disabled).toBe(true);
+  expect(root.textContent).toContain(
+    "成交额 11201.00 · 实计税费 0.00（已勾选含费成本价，不重复计费）",
+  );
+
+  // 提交携带 4 位小数 price 与 totalFeeOverride="0.00"
+  root
+    .querySelector("form")!
+    .dispatchEvent(new Event("submit", { cancelable: true }));
+  await flush();
+  const buyPost = fn.mock.calls.find(
+    ([u, o]) => String(u).endsWith("/portfolio/trades") && o?.method === "POST",
+  )!;
+  expect(JSON.parse(String(buyPost[1]?.body))).toMatchObject({
+    side: "BUY",
+    price: "5.6005",
+    shares: 2000,
+    totalFeeOverride: "0.00",
+  });
+
+  // 取消勾选恢复自动估算与可编辑
+  feeCheckbox.click();
+  await flush();
+  expect(feeCheckbox.checked).toBe(false);
+  expect(feeInput.disabled).toBe(false);
+  expect(feeInput.value).toBe("5.06");
+  expect(root.textContent).toContain("佣金 5.00");
+
+  // 再次勾选后通过搜索 pick() 切换标的，开关重置为 false
+  feeCheckbox.click();
+  await flush();
+  expect(feeCheckbox.checked).toBe(true);
+  const searchInput = root.querySelector<HTMLInputElement>(
+    'input[placeholder*="代码"]',
+  )!;
+  searchInput.value = "600002";
+  searchInput.dispatchEvent(new Event("input"));
+  await new Promise((r) => setTimeout(r, 320));
+  root.querySelector<HTMLButtonElement>(".results button")!.click();
+  await flush();
+  expect(feeCheckbox.checked).toBe(false);
+});
+
+it("含费开关在切换卖出模式后隐藏且提交不携带锁定0.00", async () => {
+  HTMLDialogElement.prototype.showModal = vi.fn();
+  const position = {
+    code: "600001",
+    name: "测试标的",
+    latestPrice: "5.5905",
+    stopLossPrice: "5.00",
+    targetProfitPrice: "6.50",
+    totalShares: 1000,
+    sellableShares: 1000,
+    frozenShares: 0,
+  };
+  const fetch = await render(
+    Trade,
+    {
+      "portfolio/overview": { positions: [position] },
+      settings: { defaultStopLossPct: "7", minRrRatio: "2" },
+      "portfolio/fee-preview": {
+        grossAmount: "5590.50",
+        commission: "5.00",
+        transferFee: "0.06",
+        stampDuty: "2.80",
+        totalFee: "7.86",
+      },
+      "portfolio/trades": {
+        trade: {
+          side: "SELL",
+          name: "测试标的",
+          shares: 1000,
+          realizedNetPnl: "100.00",
+        },
+        overview: { positions: [] },
+      },
+    },
+    { order: { side: "BUY", seed: position } },
+  );
+  await new Promise((r) => setTimeout(r, 250));
+  const feeCheckbox = root.querySelector<HTMLInputElement>(
+    ".fee-toggle input[type=checkbox]",
+  )!;
+  feeCheckbox.click();
+  await flush();
+  expect(feeCheckbox.checked).toBe(true);
+
+  const sellBtn = [...root.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "卖出",
+  )!;
+  sellBtn.click();
+  await new Promise((r) => setTimeout(r, 250));
+  expect(root.querySelector(".fee-toggle")).toBeNull();
+
+  root
+    .querySelector("form")!
+    .dispatchEvent(new Event("submit", { cancelable: true }));
+  await flush();
+  const post = fetch.mock.calls.find(
+    ([u, o]) => String(u).endsWith("/portfolio/trades") && o?.method === "POST",
+  )!;
+  const payload = JSON.parse(String(post[1].body));
+  expect(payload.side).toBe("SELL");
+  expect(payload.totalFeeOverride).toBeUndefined();
+});
+
+it("买入5位小数价格即时提示价格最多支持4位小数且不触发预览", async () => {
+  HTMLDialogElement.prototype.showModal = vi.fn();
+  const fetch = await render(
+    Trade,
+    { "portfolio/overview": { positions: [] }, settings: {} },
+    {
+      order: {
+        side: "BUY",
+        seed: {
+          code: "600001",
+          suggestedShares: 100,
+          latestClose: "5.5905",
+          stopLossPrice: "5.1992",
+          targetPrice: "6.3732",
+        },
+      },
+    },
+  );
+  const priceInput = root.querySelector<HTMLInputElement>(".numbers input")!;
+  priceInput.value = "5.59051";
+  priceInput.dispatchEvent(new Event("input"));
+  await new Promise((r) => setTimeout(r, 240));
+  expect(root.textContent).toContain("价格最多支持 4 位小数");
+  expect(fetch.mock.calls.some(([u]) => String(u).includes("fee-preview"))).toBe(
+    false,
+  );
+});
+
+it("调整风险线支持4位小数并拦截5位小数", async () => {
+  HTMLDialogElement.prototype.showModal = vi.fn();
+  const position = {
+    code: "600001",
+    name: "测试标的",
+    latestPrice: "5.5905",
+    stopLossPrice: "5.00",
+    targetProfitPrice: "6.00",
+    totalShares: 1000,
+    sellableShares: 1000,
+    frozenShares: 0,
+    trailingEnabled: false,
+  };
+  const fetch = await render(
+    Trade,
+    {
+      "portfolio/overview": { positions: [position] },
+      settings: {},
+      "portfolio/positions/600001/discipline": position,
+    },
+    { order: { side: "risk", seed: position } },
+  );
+  expect(root.querySelector(".fee-toggle")).toBeNull();
+  const inputs = [...root.querySelectorAll<HTMLInputElement>(".numbers input")];
+  inputs[0].value = "5.20051";
+  inputs[0].dispatchEvent(new Event("input"));
+  inputs[1].value = "6.2005";
+  inputs[1].dispatchEvent(new Event("input"));
+  root
+    .querySelector("form")!
+    .dispatchEvent(new Event("submit", { cancelable: true }));
+  await flush();
+  expect(root.textContent).toContain("价格最多支持 4 位小数");
+  expect(fetch.mock.calls.some(([u]) => String(u).includes("/discipline"))).toBe(
+    false,
+  );
+
+  inputs[0].value = "5.2005";
+  inputs[0].dispatchEvent(new Event("input"));
+  root
+    .querySelector("form")!
+    .dispatchEvent(new Event("submit", { cancelable: true }));
+  await flush();
+  const patch = fetch.mock.calls.find(([u]) =>
+    String(u).endsWith("/portfolio/positions/600001/discipline"),
+  )!;
+  expect(JSON.parse(String(patch[1].body))).toEqual({
+    stopLossPrice: "5.2005",
+    targetProfitPrice: "6.2005",
+    trailingEnabled: false,
+  });
+});
+
+it("自选股自定义价位支持4位小数并精准拦截5位小数", async () => {
+  let desk!: ReturnType<typeof useDesk>;
+  const fn = vi.fn(async (url: string, _opts?: RequestInit) =>
+    Response.json({
+      code: "OK",
+      data: url.includes("watchlist?")
+        ? {
+            items: [
+              {
+                id: 1,
+                code: "600010",
+                thscode: "600010.SH",
+                name: "星野科技",
+                board: "MAIN",
+                boardAllowed: true,
+                latestPrice: "5.5905",
+                customBuyLow: "5.50",
+                customBuyHigh: "5.80",
+                customStopLoss: "5.20",
+                customTargetPrice: "6.50",
+                latestRrRatio: "2.30",
+                intradayWatchEnabled: true,
+                notes: "",
+                createdAt: "2026-12-16",
+              },
+            ],
+            total: 1,
+            page: 1,
+            pageSize: 50,
+          }
+        : {},
+    }),
+  );
+  vi.stubGlobal("fetch", fn);
+  const pinia = createPinia();
+  app = createApp({
+    setup() {
+      desk = useDesk();
+      return () => h(Watch);
+    },
+  });
+  app
+    .provide(routeLocationKey, { params: {} } as RouteLocationNormalizedLoaded)
+    .use(pinia)
+    .component("RouterLink", { template: "<div/>", render: () => h("div") });
+  app.mount(root);
+  await flush();
+
+  const itemForm = root.querySelector<HTMLFormElement>("form.line")!;
+  expect(itemForm.hasAttribute("novalidate")).toBe(true);
+  const priceInputs = [
+    ...itemForm.querySelectorAll<HTMLInputElement>("input.short"),
+  ];
+  expect(priceInputs).toHaveLength(4);
+  for (const input of priceInputs) {
+    expect(input.getAttribute("pattern")).toBe("[0-9]+([.][0-9]{1,4})?");
+  }
+
+  // 5 位小数拦截并提示精准中文
+  priceInputs[0].value = "5.59051";
+  priceInputs[0].dispatchEvent(new Event("input"));
+  itemForm.dispatchEvent(new Event("submit", { cancelable: true }));
+  await flush();
+  expect(desk.notice).toBe("价格最多支持 4 位小数");
+  expect(fn.mock.calls.some(([, o]) => o?.method === "PUT")).toBe(false);
+
+  // 非正数拦截并提示大于 0 的对应字段
+  priceInputs[0].value = "0";
+  priceInputs[0].dispatchEvent(new Event("input"));
+  itemForm.dispatchEvent(new Event("submit", { cancelable: true }));
+  await flush();
+  expect(desk.notice).toBe("请填写大于 0 的低吸下限");
+  expect(fn.mock.calls.some(([, o]) => o?.method === "PUT")).toBe(false);
+
+  // 4 位小数正常提交保存
+  priceInputs[0].value = "5.5905";
+  priceInputs[0].dispatchEvent(new Event("input"));
+  priceInputs[1].value = "5.8005";
+  priceInputs[1].dispatchEvent(new Event("input"));
+  priceInputs[2].value = "5.2005";
+  priceInputs[2].dispatchEvent(new Event("input"));
+  priceInputs[3].value = "6.5005";
+  priceInputs[3].dispatchEvent(new Event("input"));
+  itemForm.dispatchEvent(new Event("submit", { cancelable: true }));
+  await flush();
+  const put = fn.mock.calls.find(([, o]) => o?.method === "PUT")!;
+  expect(JSON.parse(String(put[1]?.body))).toEqual({
+    intradayWatchEnabled: true,
+    customBuyLow: "5.5905",
+    customBuyHigh: "5.8005",
+    customStopLoss: "5.2005",
+    customTargetPrice: "6.5005",
+  });
 });

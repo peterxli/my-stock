@@ -6,7 +6,7 @@ import type {
   PortfolioTradeCreateRequest,
   FeePreviewApiResponse,
 } from "./contract";
-import { prefill, validate, cash, lines } from "./rules";
+import { prefill, validate, priceValid, checkPrice, lines } from "./rules";
 import Search from "./Search.vue";
 import State from "./State.vue";
 const { order } = defineProps<{
@@ -33,13 +33,27 @@ const lower = computed(
 );
 const errors = ref<Record<string, string>>({}),
   saving = ref(false),
-  auto = ref(false);
+  auto = ref(false),
+  feeIncluded = ref(false);
 const fees = ref<FeePreviewApiResponse["data"]>(),
   feeError = ref(""),
   attempt = ref(0);
 onMounted(() => modal.value?.showModal());
+watch(
+  feeIncluded,
+  (checked) => {
+    delete errors.value.totalFeeOverride;
+    if (checked && !risk && f.value.side === "BUY") {
+      f.value.totalFeeOverride = "0.00";
+    } else {
+      delete f.value.totalFeeOverride;
+    }
+  },
+  { flush: "sync" },
+);
 function pick(seed: Seed, side: TradeSide = f.value.side) {
   const p = data.value?.[0].positions.find((x) => x.code === seed.code);
+  feeIncluded.value = false;
   name.value = seed.name ?? p?.name;
   errors.value = {};
   f.value = prefill(seed, side, p);
@@ -57,7 +71,7 @@ function switchSide(side: TradeSide) {
   );
 }
 function defaults() {
-  if (auto.value && cash(f.value.price) && data.value)
+  if (auto.value && priceValid(f.value.price) && data.value)
     Object.assign(f.value, lines(f.value.price, data.value[1]));
 }
 watch(
@@ -69,7 +83,12 @@ watch(
   (_, __, cancel) => {
     fees.value = undefined;
     feeError.value = "";
-    delete f.value.totalFeeOverride;
+    if (feeIncluded.value && !risk && f.value.side === "BUY") {
+      f.value.totalFeeOverride = "0.00";
+      delete errors.value.totalFeeOverride;
+    } else {
+      delete f.value.totalFeeOverride;
+    }
     const { side, price, shares } = f.value;
     if (!risk && side === "BUY") {
       const fields = validate(f.value, holding.value);
@@ -82,7 +101,12 @@ watch(
         return;
       }
     }
-    if (risk || !cash(price) || !Number.isSafeInteger(shares) || shares < 1)
+    if (
+      risk ||
+      !priceValid(price) ||
+      !Number.isSafeInteger(shares) ||
+      shares < 1
+    )
       return;
     let active = true;
     const timer = setTimeout(async () => {
@@ -118,14 +142,17 @@ async function save() {
   const v = f.value;
   errors.value = risk ? {} : validate(v, holding.value);
   if (risk) {
-    if (!cash(v.stopLossPrice)) errors.value.stopLossPrice = "请填写有效止损价";
-    if (
-      !cash(v.targetProfitPrice) ||
+    const stopErr = checkPrice(v.stopLossPrice, "铁律止损价");
+    const targetErr = checkPrice(v.targetProfitPrice, "第一目标止盈价");
+    if (stopErr) errors.value.stopLossPrice = stopErr;
+    else if (lower.value && !v.allowLowerStopLoss)
+      errors.value.stopLossPrice = "请确认主动下调止损价";
+    if (targetErr) errors.value.targetProfitPrice = targetErr;
+    else if (
+      !stopErr &&
       Number(v.targetProfitPrice) <= Number(v.stopLossPrice)
     )
       errors.value.targetProfitPrice = "目标价须高于止损价";
-    if (lower.value && !v.allowLowerStopLoss)
-      errors.value.stopLossPrice = "请确认主动下调止损价";
   }
   if (Object.keys(errors.value).length) return focus();
   if (!risk && !fees.value) {
@@ -272,11 +299,14 @@ async function save() {
             <label :class="{ invalid: errors.totalFeeOverride }"
               >交易税费（元）<input
                 inputmode="decimal"
-                :value="f.totalFeeOverride ?? fees?.totalFee"
-                :disabled="!fees"
+                :value="
+                  feeIncluded ? '0.00' : (f.totalFeeOverride ?? fees?.totalFee ?? '')
+                "
+                :disabled="feeIncluded || !fees"
                 @input="
-                  f.totalFeeOverride =
-                    ($event.target as HTMLInputElement).value || null
+                  if (!feeIncluded)
+                    f.totalFeeOverride =
+                      ($event.target as HTMLInputElement).value || null;
                 "
               /><small>{{ errors.totalFeeOverride }}</small></label
             ></template
@@ -285,19 +315,25 @@ async function save() {
             ><label :class="{ invalid: errors.stopLossPrice }"
               >铁律止损价<input
                 inputmode="decimal"
-                v-model="f.stopLossPrice"
+                v-model.trim="f.stopLossPrice"
                 @input="auto = false"
               /><small>{{ errors.stopLossPrice }}</small></label
             >
             <label :class="{ invalid: errors.targetProfitPrice }"
               >第一目标止盈价<input
                 inputmode="decimal"
-                v-model="f.targetProfitPrice"
+                v-model.trim="f.targetProfitPrice"
                 @input="auto = false"
               /><small>{{ errors.targetProfitPrice }}</small></label
             ></template
           >
         </div>
+        <label class="fee-toggle" v-if="!risk && f.side === 'BUY'"
+          ><input
+            type="checkbox"
+            v-model="feeIncluded"
+          />按券商含费成本价录入（税费自动置 0，不重复计费）</label
+        >
         <label class="hint" v-if="lower && f.side === 'BUY'"
           ><input
             type="checkbox"
@@ -309,8 +345,8 @@ async function save() {
         >
         <template v-else
           ><p v-if="fees">
-            成交额 {{ fees.grossAmount }} · 佣金 {{ fees.commission }} · 过户费
-            {{ fees.transferFee }} · 印花税 {{ fees.stampDuty }}
+            <template v-if="feeIncluded">成交额 {{ fees.grossAmount }} · 实计税费 0.00（已勾选含费成本价，不重复计费）</template>
+            <template v-else>成交额 {{ fees.grossAmount }} · 佣金 {{ fees.commission }} · 过户费 {{ fees.transferFee }} · 印花税 {{ fees.stampDuty }}</template>
           </p>
           <button type="button" v-else-if="feeError" @click="attempt++">
             {{ feeError }}，重试
